@@ -25,6 +25,7 @@
     <!-- JSON tests -->
     <Compile Include="JSON/JsonValueTests.fs" />
     <Compile Include="JSON/JsonSerializerTests.fs" />
+    <Compile Include="JSON/JsonExactNumberTests.fs" />
     <!-- CSV tests -->
     <Compile Include="CSV/CsvParserTests.fs" />
     <Compile Include="CSV/CsvSerializerTests.fs" />

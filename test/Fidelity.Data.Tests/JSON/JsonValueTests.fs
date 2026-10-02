@@ -4,6 +4,11 @@ module Fidelity.Data.JSON.Tests.JsonValueTests
 open Expecto
 open Fidelity.Data.JSON
 
+let private literal text =
+    match JsonNumberLiteral.tryCreate text with
+    | Ok value -> JsonValue.NumberLiteral value
+    | Error message -> failwith message
+
 [<Tests>]
 let nullTests =
     testList "JSON Null" [
@@ -31,29 +36,9 @@ let boolTests =
 [<Tests>]
 let numberTests =
     testList "JSON Numbers" [
-        test "parse integer" {
-            Expect.equal (Json.parseOrFail "42") (JsonValue.Number 42.0) "integer"
-        }
-
-        test "parse negative integer" {
-            Expect.equal (Json.parseOrFail "-7") (JsonValue.Number -7.0) "negative"
-        }
-
-        test "parse float" {
-            Expect.equal (Json.parseOrFail "3.14") (JsonValue.Number 3.14) "float"
-        }
-
-        test "parse scientific notation" {
-            Expect.equal (Json.parseOrFail "1.5e10") (JsonValue.Number 1.5e10) "scientific"
-        }
-
-        test "parse negative exponent" {
-            Expect.equal (Json.parseOrFail "2.5E-3") (JsonValue.Number 2.5e-3) "neg exponent"
-        }
-
-        test "parse zero" {
-            Expect.equal (Json.parseOrFail "0") (JsonValue.Number 0.0) "zero"
-        }
+        for text in ["42"; "-7"; "3.14"; "1.5e10"; "2.5E-3"; "0"] do
+            testCase ("parse exact token " + text) <| fun _ ->
+                Expect.equal (Json.parseOrFail text) (literal text) "parsed numbers preserve their tokens"
     ]
 
 [<Tests>]
@@ -101,19 +86,19 @@ let arrayTests =
         }
 
         test "parse single-element array" {
-            Expect.equal (Json.parseOrFail "[1]") (JsonValue.Array [JsonValue.Number 1.0]) "single"
+            Expect.equal (Json.parseOrFail "[1]") (JsonValue.Array [JsonValue.ofInt64 1L]) "single"
         }
 
         test "parse multi-element array" {
             let v = Json.parseOrFail "[1, 2, 3]"
-            let expected = JsonValue.Array [JsonValue.Number 1.0; JsonValue.Number 2.0; JsonValue.Number 3.0]
+            let expected = JsonValue.Array [JsonValue.ofInt64 1L; JsonValue.ofInt64 2L; JsonValue.ofInt64 3L]
             Expect.equal v expected "multi"
         }
 
         test "parse mixed-type array" {
             let v = Json.parseOrFail "[1, \"two\", true, null]"
             let expected = JsonValue.Array [
-                JsonValue.Number 1.0
+                JsonValue.ofInt64 1L
                 JsonValue.String "two"
                 JsonValue.Bool true
                 JsonValue.Null
@@ -123,8 +108,8 @@ let arrayTests =
 
         test "parse nested arrays" {
             let v = Json.parseOrFail "[[1, 2], [3, 4]]"
-            let inner1 = JsonValue.Array [JsonValue.Number 1.0; JsonValue.Number 2.0]
-            let inner2 = JsonValue.Array [JsonValue.Number 3.0; JsonValue.Number 4.0]
+            let inner1 = JsonValue.Array [JsonValue.ofInt64 1L; JsonValue.ofInt64 2L]
+            let inner2 = JsonValue.Array [JsonValue.ofInt64 3L; JsonValue.ofInt64 4L]
             Expect.equal v (JsonValue.Array [inner1; inner2]) "nested"
         }
     ]
@@ -143,16 +128,16 @@ let objectTests =
 
         test "parse multi-key object" {
             let v = Json.parseOrFail """{"a": 1, "b": 2, "c": 3}"""
-            Expect.equal (JsonValue.prop "a" v) (Some (JsonValue.Number 1.0)) "a"
-            Expect.equal (JsonValue.prop "b" v) (Some (JsonValue.Number 2.0)) "b"
-            Expect.equal (JsonValue.prop "c" v) (Some (JsonValue.Number 3.0)) "c"
+            Expect.equal (JsonValue.prop "a" v) (Some (JsonValue.ofInt64 1L)) "a"
+            Expect.equal (JsonValue.prop "b" v) (Some (JsonValue.ofInt64 2L)) "b"
+            Expect.equal (JsonValue.prop "c" v) (Some (JsonValue.ofInt64 3L)) "c"
         }
 
         test "parse nested object" {
             let v = Json.parseOrFail """{"outer": {"inner": 42}}"""
             let outer = JsonValue.prop "outer" v
             Expect.isSome outer "outer exists"
-            Expect.equal (JsonValue.prop "inner" outer.Value) (Some (JsonValue.Number 42.0)) "inner"
+            Expect.equal (JsonValue.prop "inner" outer.Value) (Some (JsonValue.ofInt64 42L)) "inner"
         }
 
         test "parse object with array value" {
@@ -215,7 +200,7 @@ let navigationTests =
 
         test "item returns by index" {
             let v = Json.parseOrFail "[10, 20, 30]"
-            Expect.equal (JsonValue.item 1 v) (Some (JsonValue.Number 20.0)) "item at 1"
+            Expect.equal (JsonValue.item 1 v) (Some (JsonValue.ofInt64 20L)) "item at 1"
         }
 
         test "count for array" {

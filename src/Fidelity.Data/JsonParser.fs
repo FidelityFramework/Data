@@ -13,6 +13,29 @@ open XParsec.CharParsers
 /// Parser implementation for JSON.
 module JsonParser =
 
+    type private ParseState = {
+        Depth: int
+        MaxDepth: int
+        // Collection parsers can backtrack over a failed child. Keep the hard
+        // resource-limit diagnostic in this parse's own state across that rewind.
+        DepthError: string option ref
+    }
+
+    let private withinContainer p =
+        parser {
+            let! state = getUserState
+            if state.Depth >= state.MaxDepth then
+                let! position = getPosition
+                let message = $"Maximum JSON nesting depth of {state.MaxDepth} exceeded"
+                state.DepthError.Value <- Some $"JSON parse error at position {position.Index}: {message}"
+                return! fail (Message message)
+            else
+                do! setUserState { state with Depth = state.Depth + 1 }
+                let! value = p
+                do! setUserState state
+                return value
+        }
+
     // ============================================================================
     // Whitespace
     // ============================================================================
@@ -46,16 +69,16 @@ module JsonParser =
         parser {
             let! chars, _ =
                 manyCharsTill anyChar (
-                    fun (reader: Reader<char, unit, _, _>) ->
+                    fun (reader: Reader<char, ParseState, _, _>) ->
                         match reader.Peek() with
                         | ValueSome c when isDigit c || c = '+' || c = '-' || c = '.' || c = 'e' || c = 'E' ->
                             fail (Message "still in number") reader
                         | _ ->
                             preturn () reader
                 )
-            match System.Double.TryParse(chars, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-            | true, v -> return JsonValue.Number v
-            | false, _ -> return! fail (Message $"Invalid number: {chars}")
+            match JsonNumberLiteral.tryCreate chars with
+            | Ok literal -> return JsonValue.NumberLiteral literal
+            | Error message -> return! fail (Message message)
         }
 
     // ============================================================================
@@ -104,8 +127,12 @@ module JsonParser =
                     let! _ = pchar '\\'
                     let! _ = pchar 'u'
                     let! low = pUnicodeEscape
-                    let codePoint = 0x10000 + ((high - 0xD800) <<< 10) + (low - 0xDC00)
-                    return System.Char.ConvertFromUtf32(codePoint)
+                    if low >= 0xDC00 && low <= 0xDFFF then
+                        return string (char high) + string (char low)
+                    else
+                        return! fail (Message "A high surrogate must be followed by a low surrogate escape")
+                elif high >= 0xDC00 && high <= 0xDFFF then
+                    return! fail (Message "An unpaired low surrogate is not a Unicode scalar")
                 else
                     return string (char high)
             | _ -> return! fail (Message $"Invalid escape: \\{c}")
@@ -113,7 +140,16 @@ module JsonParser =
 
     /// Parse a JSON string character (not quote, not backslash, not control char).
     let private pStringChar =
-        satisfy (fun c -> c <> '"' && c <> '\\' && c > '\u001F') |>> string
+        parser {
+            let! c = satisfy (fun c -> c <> '"' && c <> '\\' && c > '\u001F')
+            if c >= '\uD800' && c <= '\uDBFF' then
+                let! low = satisfy (fun low -> low >= '\uDC00' && low <= '\uDFFF')
+                return string c + string low
+            elif c >= '\uDC00' && c <= '\uDFFF' then
+                return! fail (Message "An unpaired low surrogate is not a Unicode scalar")
+            else
+                return string c
+        }
 
     /// Parse a string segment: either a regular char or an escape sequence.
     let private pStringSegment =
@@ -122,7 +158,7 @@ module JsonParser =
     /// Parse a JSON string (the content between quotes).
     let private pJsonString =
         pchar '"' >>. many pStringSegment .>> pchar '"'
-        |>> fun parts -> parts |> Seq.toList |> List.fold (+) ""
+        |>> fun parts -> String.concat "" parts
 
     let private pStringValue =
         pJsonString |>> JsonValue.String
@@ -131,7 +167,7 @@ module JsonParser =
     // Recursive structures (Object, Array)
     // ============================================================================
 
-    let private pValueRef = RefParser<JsonValue, char, unit, _, _>()
+    let private pValueRef = RefParser<JsonValue, char, ParseState, _, _>()
 
     /// Array: [ value, value, ... ]
     let private pArray =
@@ -173,11 +209,11 @@ module JsonParser =
     // ============================================================================
 
     let private pValue =
-        fun (reader: Reader<char, unit, _, _>) ->
+        fun (reader: Reader<char, ParseState, _, _>) ->
             match reader.Peek() with
             | ValueSome '"' -> pStringValue reader
-            | ValueSome '{' -> pObject reader
-            | ValueSome '[' -> pArray reader
+            | ValueSome '{' -> withinContainer pObject reader
+            | ValueSome '[' -> withinContainer pArray reader
             | ValueSome 't' -> pTrue reader
             | ValueSome 'f' -> pFalse reader
             | ValueSome 'n' -> pNull reader
@@ -200,11 +236,23 @@ module JsonParser =
             return value
         }
 
-    /// Parse a JSON string into a value.
+    /// Parse with a nonnegative nesting limit, counting open arrays and objects.
+    let parseWithMaxDepth (maxDepth: int) (input: string) : Result<JsonValue, string> =
+        if maxDepth < 0 then Error "Maximum JSON nesting depth must be nonnegative."
+        elif isNull input then Error "JSON input must not be null."
+        else
+            let state = { Depth = 0; MaxDepth = maxDepth; DepthError = ref None }
+            let reader = Reader.ofString input state
+            let parsed = pDocument reader
+            match state.DepthError.Value with
+            | Some message -> Error message
+            | None ->
+                match parsed with
+                | Ok result -> Ok result.Parsed
+                | Error err ->
+                    let pos = err.Position.Index
+                    Error $"JSON parse error at position {pos}: {err.Errors}"
+
+    /// Parse a JSON string, limiting open arrays and objects to 64 levels.
     let parse (input: string) : Result<JsonValue, string> =
-        let reader = Reader.ofString input ()
-        match pDocument reader with
-        | Ok result -> Ok result.Parsed
-        | Error err ->
-            let pos = err.Position.Index
-            Error $"JSON parse error at position {pos}: {err.Errors}"
+        parseWithMaxDepth 64 input

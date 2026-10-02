@@ -119,7 +119,16 @@ module Xml =
 
 ## JSON Module
 
-RFC 8259 compliant JSON parser and serializer with compact and pretty-print output.
+JSON parser and serializer with compact and pretty-print output. Numbers follow
+RFC 8259 grammar and parse as validated `JsonValue.NumberLiteral` tokens, retaining
+all digits, decimal scale and exponent spelling. Numeric selection belongs to the
+consumer: `tryAsInt64` and `tryAsUInt64` read integer-spelled tokens exactly, while
+`asNumber` explicitly selects a potentially lossy binary float. `JsonValue.Number`
+remains available for constructing a value that is already a float.
+
+Parsing limits arrays and objects to 64 open levels by default; use
+`parseWithMaxDepth` to choose a different limit. Strings require valid Unicode
+scalar sequences, including paired surrogate escapes.
 
 ### Usage
 
@@ -130,7 +139,7 @@ let json = """{"name": "Alice", "scores": [98, 87, 95]}"""
 
 let v = Json.parseOrFail json
 Json.prop "name" v |> Option.bind Json.asString   // Some "Alice"
-Json.prop "scores" v |> Option.map Json.items      // Some [Number 98; ...]
+Json.prop "scores" v |> Option.map Json.items      // Some [NumberLiteral ...; ...]
 
 // Round-trip
 Json.serialize v          // compact
@@ -142,11 +151,16 @@ Json.serializePretty v    // indented
 ```fsharp
 module Json =
     val parse         : string -> Result<JsonValue, string>
+    val parseWithMaxDepth: int -> string -> Result<JsonValue, string>
     val parseOrFail   : string -> JsonValue
     val serialize     : JsonValue -> string
     val serializePretty: JsonValue -> string
     val prop          : string -> JsonValue -> JsonValue option
     val asString      : JsonValue -> string option
+    val ofInt64       : int64 -> JsonValue
+    val ofUInt64      : uint64 -> JsonValue
+    val tryAsInt64    : JsonValue -> int64 option
+    val tryAsUInt64   : JsonValue -> uint64 option
     val asNumber      : JsonValue -> float option
     val asInt         : JsonValue -> int64 option
     val asBool        : JsonValue -> bool option

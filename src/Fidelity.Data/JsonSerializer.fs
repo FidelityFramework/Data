@@ -58,6 +58,7 @@ module JsonSerializer =
         | JsonValue.Bool true -> sb.Append("true") |> ignore
         | JsonValue.Bool false -> sb.Append("false") |> ignore
         | JsonValue.Number n -> sb.Append(formatNumber n) |> ignore
+        | JsonValue.NumberLiteral literal -> sb.Append(JsonNumberLiteral.text literal) |> ignore
         | JsonValue.String s -> sb.Append(escapeString s) |> ignore
         | JsonValue.Array items ->
             sb.Append('[') |> ignore
@@ -91,6 +92,7 @@ module JsonSerializer =
             | JsonValue.Bool true -> sb.Append("true") |> ignore
             | JsonValue.Bool false -> sb.Append("false") |> ignore
             | JsonValue.Number n -> sb.Append(formatNumber n) |> ignore
+            | JsonValue.NumberLiteral literal -> sb.Append(JsonNumberLiteral.text literal) |> ignore
             | JsonValue.String s -> sb.Append(escapeString s) |> ignore
             | JsonValue.Array [] -> sb.Append("[]") |> ignore
             | JsonValue.Array items ->

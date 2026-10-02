@@ -9,6 +9,10 @@ module Json =
     let parse (input: string) : Result<JsonValue, string> =
         JsonParser.parse input
 
+    /// Parse with a nonnegative limit on open arrays and objects (default: 64).
+    let parseWithMaxDepth (maxDepth: int) (input: string) : Result<JsonValue, string> =
+        JsonParser.parseWithMaxDepth maxDepth input
+
     /// Parse a JSON string, throwing an exception on failure.
     let parseOrFail (input: string) : JsonValue =
         match parse input with
@@ -31,7 +35,19 @@ module Json =
     let asString (value: JsonValue) : string option =
         JsonValue.asString value
 
-    /// Extract a number value.
+    /// Construct an exact signed integer.
+    let ofInt64 value = JsonValue.ofInt64 value
+
+    /// Construct an exact unsigned integer.
+    let ofUInt64 value = JsonValue.ofUInt64 value
+
+    /// Extract an exact integer-spelled literal; fractions and exponents are rejected.
+    let tryAsInt64 value = JsonValue.tryAsInt64 value
+
+    /// Extract an exact unsigned integer-spelled literal, with overflow detection.
+    let tryAsUInt64 value = JsonValue.tryAsUInt64 value
+
+    /// Explicitly convert a number to binary float (potentially lossy).
     let asNumber (value: JsonValue) : float option =
         JsonValue.asNumber value
 
