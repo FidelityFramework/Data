@@ -10,8 +10,8 @@ Fidelity.Data is a unified library providing parsers and serializers for common 
 
 | Module | Namespace | Spec | Status |
 |--------|-----------|------|--------|
-| **TOML** | `Fidelity.Data.TOML` | [TOML 1.0.0](https://toml.io/en/v1.0.0) | Complete |
-| **XML** | `Fidelity.Data.XML` | XML 1.0 | Complete |
+| **TOML** | `Fidelity.Data.TOML` | [TOML 1.0.0](https://toml.io/en/v1.0.0) | Implemented; validation gaps noted below |
+| **XML** | `Fidelity.Data.XML` | XML 1.0 | Implemented; validation gaps noted below |
 | **JSON** | `Fidelity.Data.JSON` | [RFC 8259](https://datatracker.ietf.org/doc/html/rfc8259) | Complete |
 | **CSV** | `Fidelity.Data.CSV` | [RFC 4180](https://datatracker.ietf.org/doc/html/rfc4180) | Complete |
 | **YAML** | `Fidelity.Data.YAML` | YAML 1.2 Core Schema | Complete |
@@ -30,7 +30,11 @@ dotnet add package Fidelity.Data
 
 ## TOML Module
 
-Full TOML 1.0.0 compliance — all data types, structural features, and round-trip serialization.
+TOML data types, tables, dotted keys and round-trip serialization. Fanion's
+integration exercises ordered declarations and implied tables inside inline
+values. Invalid-input validation still needs work for numeric and date/time
+ranges, Unicode escapes, multiline controls and some table redefinitions;
+this is not yet a complete TOML 1.0 conformance claim.
 
 ### Usage
 
@@ -93,6 +97,9 @@ provenance can read it without reparsing source text or matching comments.
 ## XML Module
 
 XML 1.0 parser with elements, attributes, text, CDATA, comments, processing instructions, and namespaces.
+
+Namespace binding, duplicate-attribute and unknown-entity rejection, and DTD
+handling still need work before replacing a validating XML boundary.
 
 ### Usage
 

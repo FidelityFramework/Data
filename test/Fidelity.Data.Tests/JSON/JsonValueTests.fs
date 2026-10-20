@@ -76,6 +76,48 @@ let stringTests =
             let v = Json.parseOrFail "\"a\\/b\""
             Expect.equal v (JsonValue.String "a/b") "solidus"
         }
+
+        test "long ordinary runs preserve ASCII and non-ASCII characters" {
+            let text = String.replicate 32768 "aλ中\uD7FF\uE000"
+            Expect.equal (Json.parseOrFail ("\"" + text + "\"")) (JsonValue.String text)
+                "one uninterrupted run retains BMP characters on both sides of the surrogate range"
+        }
+
+        test "ordinary runs meet every escape and raw surrogate pairs" {
+            let run = String.replicate 2048 "plainλ"
+            let encoded = run + "\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\uD83D\\uDE00" + run + "😀" + run
+            let expected = run + "\"\\/\b\f\n\r\tA😀" + run + "😀" + run
+            Expect.equal (Json.parseOrFail ("\"" + encoded + "\"")) (JsonValue.String expected)
+                "decoding at run boundaries neither drops nor duplicates characters"
+        }
+
+        test "long object keys use the same string decoding" {
+            let key = String.replicate 2048 "field"
+            let json = "{\"" + key + "\\u0041\":\"value\"}"
+            Expect.equal (Json.parseOrFail json) (JsonValue.Object [key + "A", JsonValue.String "value"])
+                "key parsing observes the same run and escape boundaries as values"
+        }
+
+        test "raw control characters remain invalid at run boundaries" {
+            let run = String.replicate 2048 "plain"
+            for code in 0..31 do
+                for text in [string (char code) + run; run + string (char code); run + string (char code) + run] do
+                    Expect.isError (Json.parse ("\"" + text + "\"")) "a run cannot absorb a raw control character"
+                    Expect.isError (Json.parse ("{\"" + text + "\":0}")) "object keys reject raw controls too"
+        }
+
+        test "malformed surrogate sequences remain invalid between ordinary runs" {
+            let run = String.replicate 2048 "plain"
+            let malformed =
+                [string (char 0xD800); string (char 0xDC00)
+                 string (char 0xD800) + "A"; string (char 0xD800) + string (char 0xD800)
+                 "\\uD800"; "\\uDC00"; "\\uD800\\u0041"; "\\uD800\\uD800"
+                 string (char 0xD800) + "\\uDC00"; "\\uD800" + string (char 0xDC00)]
+            for text in malformed do
+                for encoded in [text + run; run + text; run + text + run] do
+                    Expect.isError (Json.parse ("\"" + encoded + "\"")) "invalid Unicode cannot bypass decoding via a run"
+                    Expect.isError (Json.parse ("{\"" + encoded + "\":0}")) "object keys retain the same Unicode validation"
+        }
     ]
 
 [<Tests>]

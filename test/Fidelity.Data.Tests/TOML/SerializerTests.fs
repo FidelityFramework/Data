@@ -220,6 +220,15 @@ host = "db.example.com"
             Expect.equal doc2 doc1 "Should round-trip"
         }
 
+        test "inline dotted keys round-trip implied tables without changing value kinds" {
+            for input in [
+                "key = { a.b = 1, a.c = 2, nested = { d.e = 3 }, 'quoted.key'.'quoted.leaf' = 4, empty.child = {} }"
+                "key = [{ a.b = 1, a.c = 2 }]"
+            ] do
+                let doc1, doc2, serialized = roundTrip input
+                Expect.equal doc2 doc1 ("Implied Table children must remain distinct from explicit InlineTable children: " + serialized)
+        }
+
         test "empty inline table" {
             let input = "key = { }"
             let doc1, doc2, _ = roundTrip input

@@ -195,11 +195,15 @@ module TomlSerializer =
     and private serializeInlineTable (table: TomlTable) : string =
         if Map.isEmpty table then "{ }"
         else
-            let entries =
-                table
-                |> Map.toList
-                |> List.map (fun (k, v) -> sprintf "%s = %s" (serializeKey k) (serializeValue v))
-            sprintf "{ %s }" (String.concat ", " entries)
+            let rec entries prefix table =
+                [ for key, value in Map.toList table do
+                    let path = prefix @ [serializeKey key]
+                    match value with
+                    | TomlValue.Table nested when not (Map.isEmpty nested) ->
+                        yield! entries path nested
+                    | _ ->
+                        yield sprintf "%s = %s" (String.concat "." path) (serializeValue value) ]
+            sprintf "{ %s }" (String.concat ", " (entries [] table))
 
     // =========================================================================
     // Document Serialization

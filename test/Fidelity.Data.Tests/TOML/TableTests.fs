@@ -34,6 +34,16 @@ name = "child"
             Expect.equal (Toml.getString "parent.child.name" doc) (Some "child") "Child name"
         }
 
+        test "table headers allow leading spaces and tabs" {
+            let input = "root = 1\r\n \t[parent.child] # child first\r\nvalue = 2\r\n\t [parent]\r\nname = 'parent'\r\n"
+            let result = Toml.parse input
+            Expect.isOk result "Whitespace before each header is insignificant"
+            let doc = Result.defaultValue Map.empty result
+            Expect.equal (Toml.getInt "root" doc) (Some 1L) "Root value survives"
+            Expect.equal (Toml.getInt "parent.child.value" doc) (Some 2L) "Indented child is nested"
+            Expect.equal (Toml.getString "parent.name" doc) (Some "parent") "An implied parent may still be declared"
+        }
+
         test "dotted key in root" {
             let input = "a.b.c = 1"
             let result = Toml.parse input
@@ -100,6 +110,33 @@ let inlineTableTests =
             Expect.equal (Toml.getInt "key.inner.x" doc) (Some 1L) "Should access nested"
         }
 
+        test "inline dotted keys share implied parents" {
+            let input = "key = { a.b = 1, a . c = 2, 'quoted.key'.leaf = 3, nested = { d.e = 4 } }"
+            let result = Toml.parse input
+            Expect.isOk result "Inline keys follow the same dotted-key grammar as document keys"
+            let doc = Result.defaultValue Map.empty result
+            Expect.equal (Toml.getInt "key.a.b" doc) (Some 1L) "First child survives"
+            Expect.equal (Toml.getInt "key.a.c" doc) (Some 2L) "Sibling shares its implied parent"
+            Expect.equal (Toml.getInt "key.nested.d.e" doc) (Some 4L) "Nested inline tables accept dotted keys"
+            match Toml.getTable "key" doc |> Option.bind (Map.tryFind "quoted.key") with
+            | Some(TomlValue.Table table) -> Expect.equal (Toml.getInt "leaf" table) (Some 3L) "Quoted dots stay inside one key"
+            | _ -> failtest "Expected quoted dotted key"
+        }
+
+        test "inline dotted keys reject duplicates and sealed table extension" {
+            for input in [
+                "key = { a.b = 1, a.b = 2 }"
+                "key = { a.b = 1, 'a'.'b' = 2 }"
+                "key = { a = 1, a.b = 2 }"
+                "key = { a.b = 1, a = 2 }"
+                "key = { a = { b = 1 }, a.c = 2 }"
+                "key = { a = [1], a.b = 2 }"
+                "key = { a.b = 1 }\nkey.a.c = 2"
+                "key = { a.b = 1 }\n[key.a]\nc = 2"
+            ] do
+                Expect.isError (Toml.parse input) "Dotted paths cannot redefine values or reopen a complete inline table"
+        }
+
         test "empty inline table" {
             let input = "key = {}"
             let result = Toml.parse input
@@ -124,6 +161,18 @@ let inlineTableTests =
 [<Tests>]
 let arrayOfTablesTests =
     testList "Array of Tables" [
+        test "array table headers allow leading spaces and tabs" {
+            let input = " \t[[products]]\nname = 'first'\n\t[products.details]\nvalue = 1\n  [[products]]\nname = 'second'\n"
+            let result = Toml.parse input
+            Expect.isOk result "Both array and ordinary headers accept indentation"
+            let doc = Result.defaultValue Map.empty result
+            match Toml.getValue "products" doc with
+            | Some(TomlValue.Array [TomlValue.Table first; TomlValue.Table second]) ->
+                Expect.equal (Toml.getInt "details.value" first) (Some 1L) "Indented subtable belongs to its array entry"
+                Expect.equal (Toml.getString "name" second) (Some "second") "The next indented header starts another entry"
+            | _ -> failtest "Expected two product tables"
+        }
+
         test "ordinary headers are scoped to each array table entry" {
             let input =
                 "[[products]]\nname = 'first'\n[products.details]\nvalue = 1\n"

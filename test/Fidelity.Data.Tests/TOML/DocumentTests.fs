@@ -45,6 +45,16 @@ let declarationOrderTests =
             | Some(TomlValue.Array entries) -> Expect.equal entries.Length 2 "Both entries remain in the document"
             | _ -> failtest "Expected the existing array-of-tables representation"
         }
+
+        test "inline dotted keys and indented headers preserve source declaration paths" {
+            let input = "root = { z.b = 1, z.a = { y.x = 2 }, a = 3 }\n \t[group.child]\nvalue = 4\n\t[[items]]\nkey = { n.m = 5 }\n"
+            let result = parsed input
+            Expect.equal result.DeclarationPaths
+                [["root"]; ["root"; "z"; "b"]; ["root"; "z"; "a"]; ["root"; "z"; "a"; "y"; "x"]; ["root"; "a"]
+                 ["group"; "child"]; ["group"; "child"; "value"]; ["items"]; ["items"; "key"]; ["items"; "key"; "n"; "m"]]
+                "Dotted paths expand only at declared dots; implied parents do not invent declarations"
+            Expect.equal (Toml.parse input) (Ok result.Document) "Ordered parsing retains the existing document contract"
+        }
     ]
 
 [<Tests>]
@@ -98,6 +108,18 @@ let whitespaceTests =
             Expect.isOk result "Should parse"
             let doc = Result.defaultValue Map.empty result
             Expect.isEmpty (Map.toList doc) "Should be empty"
+        }
+
+        test "indented headers allow a final whitespace-only line without newline" {
+            for input in [
+                " \t[table]\n \t "
+                "root = 1\r\n\t[table]\r\n \t "
+                "\t[[items]]\n \t "
+            ] do
+                let withNewline = Toml.parseWithOrder (input + "\n")
+                let withoutNewline = Toml.parseWithOrder input
+                Expect.isOk withoutNewline "Trailing horizontal whitespace does not require a newline"
+                Expect.equal withoutNewline withNewline "End-of-input preserves the same tables and declaration order"
         }
 
         test "multiple blank lines" {

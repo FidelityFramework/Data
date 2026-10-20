@@ -450,6 +450,34 @@ module TomlParser =
         sepBy1 (pWs >>. pSimpleKey .>> pWs) (pchar '.')
         |>> fun struct (keys, _) -> keys |> Seq.toList
 
+    /// Set a nested value, preserving duplicate and closed-inline-table guards.
+    let rec private setNested (keys: string list) (value: TomlValue) (table: TomlTable): Result<TomlTable, string> =
+        match keys with
+        | [] -> Error "Empty key path"
+        | [key] ->
+            if Map.containsKey key table then
+                Error $"Duplicate key: {key}"
+            else
+                Ok (Map.add key value table)
+        | key :: rest ->
+            match Map.tryFind key table with
+            | Some (TomlValue.Table nested) ->
+                match setNested rest value nested with
+                | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
+                | Error e -> Error e
+            | Some (TomlValue.Array entries) when not (List.isEmpty entries) ->
+                match List.last entries with
+                | TomlValue.Table nested ->
+                    setNested rest value nested
+                    |> Result.map (fun updated ->
+                        Map.add key (TomlValue.Array (List.take (entries.Length - 1) entries @ [TomlValue.Table updated])) table)
+                | _ -> Error $"Cannot extend non-table array: {key}"
+            | Some _ -> Error $"Cannot extend non-table key: {key}"
+            | None ->
+                match setNested rest value Map.empty with
+                | Ok nested -> Ok (Map.add key (TomlValue.Table nested) table)
+                | Error e -> Error e
+
     // ============================================================================
     // Values (forward reference for recursion)
     // ============================================================================
@@ -481,9 +509,7 @@ module TomlParser =
     /// Key-value pair for inline table
     let private pInlineKeyValue =
         parser {
-            let! _ = pWs
-            let! key = pSimpleKey
-            let! _ = pWs
+            let! key = pDottedKey
             let! _ = pchar '='
             let! _ = pWs
             let! value = pValueRef.Parser
@@ -500,16 +526,19 @@ module TomlParser =
             let! _ = pWs
             let! _ = pchar '}'
             let pairs = pairs |> Seq.toList
-            if (pairs |> List.map fst |> Set.ofList |> Set.count) <> pairs.Length then
-                return! fail (Message "Duplicate inline table key")
-            else
-                let table = pairs |> List.fold (fun t (k, v) -> Map.add k v.Value t) Map.empty
+            let table =
+                pairs
+                |> List.fold (fun state (keys, value) ->
+                    state |> Result.bind (setNested keys value.Value)) (Ok Map.empty)
+            match table with
+            | Error error -> return! fail (Message error)
+            | Ok table ->
                 return
                     { Value = TomlValue.InlineTable table
                       DeclarationPaths =
-                        [ for key, value in pairs do
-                            yield [key]
-                            for path in value.DeclarationPaths do yield key :: path ] }
+                        [ for keys, value in pairs do
+                            yield keys
+                            for path in value.DeclarationPaths do yield keys @ path ] }
         }
 
     /// Any TOML value
@@ -603,6 +632,7 @@ module TomlParser =
 
             // Parse table sections
             let! sections = many (parser {
+                let! _ = pWs
                 let! header = (pArrayOfTablesHeader |>> fun k -> (k, true)) <|> (pTableHeader |>> fun k -> (k, false))
                 let! _ = pLineEnd
                 let! _ = pSkipBlankLines
@@ -624,34 +654,6 @@ module TomlParser =
 
             return (rootPairs |> Seq.toList, sections |> Seq.toList)
         }
-
-    /// Set a nested value in a table
-    let rec private setNested (keys: string list) (value: TomlValue) (table: TomlTable): Result<TomlTable, string> =
-        match keys with
-        | [] -> Error "Empty key path"
-        | [key] ->
-            if Map.containsKey key table then
-                Error $"Duplicate key: {key}"
-            else
-                Ok (Map.add key value table)
-        | key :: rest ->
-            match Map.tryFind key table with
-            | Some (TomlValue.Table nested) ->
-                match setNested rest value nested with
-                | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
-                | Error e -> Error e
-            | Some (TomlValue.Array entries) when not (List.isEmpty entries) ->
-                match List.last entries with
-                | TomlValue.Table nested ->
-                    setNested rest value nested
-                    |> Result.map (fun updated ->
-                        Map.add key (TomlValue.Array (List.take (entries.Length - 1) entries @ [TomlValue.Table updated])) table)
-                | _ -> Error $"Cannot extend non-table array: {key}"
-            | Some _ -> Error $"Cannot extend non-table key: {key}"
-            | None ->
-                match setNested rest value Map.empty with
-                | Ok nested -> Ok (Map.add key (TomlValue.Table nested) table)
-                | Error e -> Error e
 
     /// Ensure a table path exists
     let rec private ensureTablePath (keys: string list) (table: TomlTable): Result<TomlTable, string> =

@@ -151,9 +151,23 @@ module JsonParser =
                 return string c
         }
 
-    /// Parse a string segment: either a regular char or an escape sequence.
+    let private isPlainStringChar c =
+        c <> '"' && c <> '\\' && c > '\u001F' && (c < '\uD800' || c > '\uDFFF')
+
+    /// Keep ordinary text contiguous; only escapes and surrogate pairs need decoding.
+    let private pPlainStringRun (reader: Reader<char, ParseState, _, _>) =
+        let start = reader.Index
+        match countMany1Satisfies isPlainStringChar reader with
+        | Ok count -> preturn (reader.Input.SpanSlice(start, int count.Parsed).ToString()) reader
+        | Error error -> Error error
+
+    /// Dispatch once per run, preserving the strict escape and surrogate parsers.
     let private pStringSegment =
-        (pchar '\\' >>. pEscape) <|> pStringChar
+        fun (reader: Reader<char, ParseState, _, _>) ->
+            match reader.Peek() with
+            | ValueSome c when isPlainStringChar c -> pPlainStringRun reader
+            | ValueSome '\\' -> (pchar '\\' >>. pEscape) reader
+            | _ -> pStringChar reader
 
     /// Parse a JSON string (the content between quotes).
     let private pJsonString =

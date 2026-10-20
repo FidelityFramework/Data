@@ -266,13 +266,8 @@ key = 1
         }
 
         test "inline table with trailing comma" {
-            // TOML spec: trailing commas NOT allowed in inline tables
-            // This test documents expected behavior
-            let input = "key = { a = 1, }"
-            let result = Toml.parse input
-            // Depending on parser strictness, this may fail or succeed
-            // The TOML 1.0.0 spec says trailing commas are not allowed
-            ()
+            for input in ["key = { a = 1, }"; "key = { a.b = 1, }"; "key = { nested = { a = 1, } }"] do
+                Expect.isError (Toml.parse input) "TOML 1.0 inline tables forbid trailing commas"
         }
 
         ptest "array of tables defines table" {
