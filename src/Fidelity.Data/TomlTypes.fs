@@ -63,6 +63,12 @@ and TomlTable = Map<string, TomlValue>
 /// Represents a complete TOML document.
 type TomlDocument = TomlTable
 
+/// A parsed document with key and table declaration paths in source order.
+/// Paths inside array entries may repeat; order is retained without inventing array keys.
+type TomlDocumentWithOrder =
+    { Document: TomlDocument
+      DeclarationPaths: string list list }
+
 /// Module for working with TOML tables.
 module TomlTable =
     /// Creates an empty TOML table.

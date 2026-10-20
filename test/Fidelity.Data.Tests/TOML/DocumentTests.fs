@@ -6,6 +6,48 @@ open Expecto
 open Fidelity.Data.TOML
 
 [<Tests>]
+let declarationOrderTests =
+    let parsed input =
+        match Toml.parseWithOrder input with
+        | Ok result -> result
+        | Error error -> failtest error
+    testList "Declaration order" [
+        test "comments and multiline strings do not become declarations" {
+            let input =
+                "# dependencies.Alpha precedes the declarations\n"
+                + "description = \"\"\"\n[dependencies.Alpha]\npath = 'earlier-looking'\n\"\"\"\n"
+                + "[dependencies.Zulu]\npath = 'first'\n[dependencies.Alpha]\npath = 'second'\n"
+            let result = parsed input
+            let children =
+                result.DeclarationPaths
+                |> List.choose (function "dependencies" :: name :: _ -> Some name | _ -> None)
+                |> List.distinct
+            Expect.equal children ["Zulu"; "Alpha"] "Declarations retain source order instead of map or substring order"
+            Expect.equal (Toml.parse input) (Ok result.Document) "The existing parse contract retains the same document"
+        }
+
+        test "dotted keys and nested inline tables retain their declaration order" {
+            let input = "root.z = { b = 1, a = { y = 2, x = 3 } }\nroot.a = 4\n"
+            let result = parsed input
+            Expect.equal result.DeclarationPaths
+                [["root"; "z"]; ["root"; "z"; "b"]; ["root"; "z"; "a"]
+                 ["root"; "z"; "a"; "y"]; ["root"; "z"; "a"; "x"]; ["root"; "a"]]
+                "Nested inline declarations stay ordered before map construction"
+            Expect.equal (Toml.getInt "root.z.a.x" result.Document) (Some 3L) "Values remain available through the existing API"
+        }
+
+        test "array table occurrences retain repeated declaration paths" {
+            let input = "[[nodes]]\nname = 'first'\n[[nodes]]\nname = 'second'\n"
+            let result = parsed input
+            Expect.equal result.DeclarationPaths [["nodes"]; ["nodes"; "name"]; ["nodes"]; ["nodes"; "name"]]
+                "Array occurrences are ordered without artificial key names"
+            match Toml.getValue "nodes" result.Document with
+            | Some(TomlValue.Array entries) -> Expect.equal entries.Length 2 "Both entries remain in the document"
+            | _ -> failtest "Expected the existing array-of-tables representation"
+        }
+    ]
+
+[<Tests>]
 let commentTests =
     testList "Comments" [
         test "line comment" {

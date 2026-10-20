@@ -454,7 +454,14 @@ module TomlParser =
     // Values (forward reference for recursion)
     // ============================================================================
 
-    let private pValueRef = RefParser<TomlValue, char, unit, _, _>()
+    type private ParsedValue =
+        { Value: TomlValue
+          DeclarationPaths: string list list }
+
+    let private scalar parser =
+        parser |>> fun value -> { Value = value; DeclarationPaths = [] }
+
+    let private pValueRef = RefParser<ParsedValue, char, unit, _, _>()
 
     /// Array: [value, value, ...]
     let private pArray =
@@ -465,7 +472,10 @@ module TomlParser =
             let! _ = optional (pchar ',')
             let! _ = pSkipWsAndComments
             let! _ = pchar ']'
-            return TomlValue.Array (values |> Seq.toList)
+            let values = values |> Seq.toList
+            return
+                { Value = TomlValue.Array (values |> List.map (fun value -> value.Value))
+                  DeclarationPaths = values |> List.collect (fun value -> value.DeclarationPaths) }
         }
 
     /// Key-value pair for inline table
@@ -489,8 +499,17 @@ module TomlParser =
             let! pairs, _ = sepBy pInlineKeyValue (pchar ',')
             let! _ = pWs
             let! _ = pchar '}'
-            let table = pairs |> Seq.fold (fun t (k, v) -> Map.add k v t) Map.empty
-            return TomlValue.InlineTable table
+            let pairs = pairs |> Seq.toList
+            if (pairs |> List.map fst |> Set.ofList |> Set.count) <> pairs.Length then
+                return! fail (Message "Duplicate inline table key")
+            else
+                let table = pairs |> List.fold (fun t (k, v) -> Map.add k v.Value t) Map.empty
+                return
+                    { Value = TomlValue.InlineTable table
+                      DeclarationPaths =
+                        [ for key, value in pairs do
+                            yield [key]
+                            for path in value.DeclarationPaths do yield key :: path ] }
         }
 
     /// Any TOML value
@@ -498,21 +517,21 @@ module TomlParser =
         fun (reader: Reader<char, unit, _, _>) ->
             match reader.Peek() with
             | ValueSome '"' ->
-                (pMlBasicString <|> pBasicString |>> TomlValue.String) reader
+                scalar (pMlBasicString <|> pBasicString |>> TomlValue.String) reader
             | ValueSome '\'' ->
-                (pMlLiteralString <|> pLiteralString |>> TomlValue.String) reader
+                scalar (pMlLiteralString <|> pLiteralString |>> TomlValue.String) reader
             | ValueSome 't' ->
-                (pstring "true" >>% TomlValue.Boolean true) reader
+                scalar (pstring "true" >>% TomlValue.Boolean true) reader
             | ValueSome 'f' ->
-                (pstring "false" >>% TomlValue.Boolean false) reader
+                scalar (pstring "false" >>% TomlValue.Boolean false) reader
             | ValueSome '[' ->
                 pArray reader
             | ValueSome '{' ->
                 pInlineTable reader
             | ValueSome c when c = 'i' || c = 'n' ->
-                (pSpecialFloat |>> TomlValue.Float) reader
+                scalar (pSpecialFloat |>> TomlValue.Float) reader
             | ValueSome c when c = '+' || c = '-' || (c >= '0' && c <= '9') ->
-                (choice [
+                scalar (choice [
                     pOffsetDateTime
                     pLocalDateTime
                     pLocalDate
@@ -566,8 +585,8 @@ module TomlParser =
     // ============================================================================
 
     type private Section =
-        | TableSection of path: string list * pairs: (string list * TomlValue) list
-        | ArrayOfTablesSection of path: string list * pairs: (string list * TomlValue) list
+        | TableSection of path: string list * pairs: (string list * ParsedValue) list
+        | ArrayOfTablesSection of path: string list * pairs: (string list * ParsedValue) list
 
     /// Parse the entire document into sections
     let private pSections =
@@ -621,6 +640,13 @@ module TomlParser =
                 match setNested rest value nested with
                 | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
                 | Error e -> Error e
+            | Some (TomlValue.Array entries) when not (List.isEmpty entries) ->
+                match List.last entries with
+                | TomlValue.Table nested ->
+                    setNested rest value nested
+                    |> Result.map (fun updated ->
+                        Map.add key (TomlValue.Array (List.take (entries.Length - 1) entries @ [TomlValue.Table updated])) table)
+                | _ -> Error $"Cannot extend non-table array: {key}"
             | Some _ -> Error $"Cannot extend non-table key: {key}"
             | None ->
                 match setNested rest value Map.empty with
@@ -637,6 +663,13 @@ module TomlParser =
                 match ensureTablePath rest nested with
                 | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
                 | Error e -> Error e
+            | Some (TomlValue.Array entries) when not (List.isEmpty entries) && not (List.isEmpty rest) ->
+                match List.last entries with
+                | TomlValue.Table nested ->
+                    ensureTablePath rest nested
+                    |> Result.map (fun updated ->
+                        Map.add key (TomlValue.Array (List.take (entries.Length - 1) entries @ [TomlValue.Table updated])) table)
+                | _ -> Error $"Cannot extend non-table array: {key}"
             | Some (TomlValue.InlineTable _) ->
                 Error $"Cannot extend inline table: {key}"
             | Some _ ->
@@ -681,15 +714,29 @@ module TomlParser =
                 | Ok nested -> Ok (Map.add key (TomlValue.Table nested) doc)
                 | Error e -> Error e
 
+    /// An ordinary table may be declared once within each enclosing array entry.
+    let rec private tableIdentity keys table =
+        match keys with
+        | [] -> []
+        | key :: rest ->
+            match Map.tryFind key table with
+            | Some(TomlValue.Table nested) -> (key, None) :: tableIdentity rest nested
+            | Some(TomlValue.Array entries) when not (List.isEmpty entries) ->
+                match List.last entries with
+                | TomlValue.Table nested -> (key, Some(entries.Length - 1)) :: tableIdentity rest nested
+                | _ -> (key, None) :: tableIdentity rest Map.empty
+            | _ -> (key, None) :: tableIdentity rest Map.empty
+
     /// Build the document from parsed sections
-    let private buildDocument (rootPairs: (string list * TomlValue) list) (sections: Section list): Result<TomlDocument, string> =
+    let private buildDocument (rootPairs: (string list * ParsedValue) list) (sections: Section list): Result<TomlDocument, string> =
         let mutable doc: TomlTable = Map.empty
         let mutable error: string option = None
+        let mutable explicitTables = Set.empty
 
         // Add root pairs
         for (keys, value) in rootPairs do
             if error.IsNone then
-                match setNested keys value doc with
+                match setNested keys value.Value doc with
                 | Ok newDoc -> doc <- newDoc
                 | Error e -> error <- Some e
 
@@ -698,14 +745,19 @@ module TomlParser =
             if error.IsNone then
                 match section with
                 | TableSection(path, pairs) ->
-                    match ensureTablePath path doc with
-                    | Ok newDoc -> doc <- newDoc
-                    | Error e -> error <- Some e
+                    let identity = tableIdentity path doc
+                    if Set.contains identity explicitTables then
+                        error <- Some("Duplicate table: " + String.concat "." path)
+                    else
+                        explicitTables <- Set.add identity explicitTables
+                        match ensureTablePath path doc with
+                        | Ok newDoc -> doc <- newDoc
+                        | Error e -> error <- Some e
 
                     if error.IsNone then
                         for (keys, value) in pairs do
                             if error.IsNone then
-                                match setNested (path @ keys) value doc with
+                                match setNested (path @ keys) value.Value doc with
                                 | Ok newDoc -> doc <- newDoc
                                 | Error e -> error <- Some e
 
@@ -713,7 +765,7 @@ module TomlParser =
                     let mutable entryTable: TomlTable = Map.empty
                     for (keys, value) in pairs do
                         if error.IsNone then
-                            match setNested keys value entryTable with
+                            match setNested keys value.Value entryTable with
                             | Ok newTable -> entryTable <- newTable
                             | Error e -> error <- Some e
 
@@ -726,12 +778,30 @@ module TomlParser =
         | Some e -> Error e
         | None -> Ok doc
 
-    /// Parse a TOML string into a document
-    let parse (input: string): Result<TomlDocument, string> =
+    /// Parse once, retaining source declaration order alongside the document maps.
+    let parseWithOrder (input: string): Result<TomlDocumentWithOrder, string> =
         let reader = Reader.ofString input ()
         match pSections reader with
         | Ok { Parsed = (rootPairs, sections) } ->
             buildDocument rootPairs sections
+            |> Result.map (fun document ->
+                let declarations prefix (pairs: (string list * ParsedValue) list) =
+                    [ for keys, value in pairs do
+                        yield prefix @ keys
+                        for path in value.DeclarationPaths do yield prefix @ keys @ path ]
+                { Document = document
+                  DeclarationPaths =
+                    [ yield! declarations [] rootPairs
+                      for section in sections do
+                          let path, pairs =
+                              match section with
+                              | TableSection(path, pairs) | ArrayOfTablesSection(path, pairs) -> path, pairs
+                          yield path
+                          yield! declarations path pairs ] })
         | Error err ->
             let pos = err.Position.Index
             Error $"Parse error at position {pos}: {err.Errors}"
+
+    /// Parse a TOML string into a document.
+    let parse (input: string): Result<TomlDocument, string> =
+        parseWithOrder input |> Result.map (fun parsed -> parsed.Document)

@@ -11,6 +11,10 @@ module Toml =
     let parse (input: string): Result<TomlDocument, string> =
         TomlParser.parse input
 
+    /// Parse a document and retain key/table declaration paths in source order.
+    let parseWithOrder (input: string): Result<TomlDocumentWithOrder, string> =
+        TomlParser.parseWithOrder input
+
     /// Parses a TOML string, throwing an exception on failure.
     let parseOrFail (input: string): TomlDocument =
         match parse input with

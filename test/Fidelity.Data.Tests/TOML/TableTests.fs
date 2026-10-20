@@ -60,6 +60,24 @@ a.b = 1
             let doc = Result.defaultValue Map.empty result
             Expect.equal (Toml.getString "key with spaces" doc) (Some "value") "Should work"
         }
+
+        test "repeated explicit table headers are rejected" {
+            for input in [
+                "[table]\na = 1\n[table]\nb = 2\n"
+                "[table]\n[table]\n"
+                "[parent.child]\na = 1\n[\"parent\".child]\nb = 2\n"
+            ] do
+                Expect.isError (Toml.parse input) "One table cannot be explicitly declared twice"
+        }
+
+        test "implicit parents may be explicitly declared later" {
+            let input = "[parent.child]\nvalue = 1\n[parent]\nname = 'parent'\n"
+            let result = Toml.parse input
+            Expect.isOk result "A child header only implicitly creates its parent"
+            let doc = Result.defaultValue Map.empty result
+            Expect.equal (Toml.getInt "parent.child.value" doc) (Some 1L) "Child survives the later parent declaration"
+            Expect.equal (Toml.getString "parent.name" doc) (Some "parent") "Parent receives its own fields"
+        }
     ]
 
 [<Tests>]
@@ -92,11 +110,42 @@ let inlineTableTests =
                 Expect.isEmpty (Map.toList t) "Should be empty"
             | _ -> failtest "Expected InlineTable"
         }
+
+        test "duplicate inline keys are rejected before map construction" {
+            for input in [
+                "key = { a = 1, a = 2 }"
+                "key = { a = 1, 'a' = 2 }"
+                "key = { nested = { path = 'first', path = 'second' } }"
+            ] do
+                Expect.isError (Toml.parse input) "Inline table keys must be unique"
+        }
     ]
 
 [<Tests>]
 let arrayOfTablesTests =
     testList "Array of Tables" [
+        test "ordinary headers are scoped to each array table entry" {
+            let input =
+                "[[products]]\nname = 'first'\n[products.details]\nvalue = 1\n"
+                + "[[products]]\nname = 'second'\n[products.details]\nvalue = 2\n"
+            let result = Toml.parse input
+            Expect.isOk result "Each array entry owns its own details table"
+            let doc = Result.defaultValue Map.empty result
+            match Toml.getValue "products" doc with
+            | Some(TomlValue.Array entries) ->
+                let values =
+                    entries |> List.map (function
+                        | TomlValue.Table table -> Toml.getInt "details.value" table
+                        | _ -> None)
+                Expect.equal values [Some 1L; Some 2L] "Both table instances retain their own values"
+            | _ -> failtest "Expected array of products"
+        }
+
+        test "ordinary headers cannot repeat within one array table entry" {
+            let input = "[[products]]\n[products.details]\na = 1\n[products.details]\nb = 2\n"
+            Expect.isError (Toml.parse input) "The same enclosing array entry cannot redefine its table"
+        }
+
         test "simple array of tables" {
             let input = """
 [[products]]

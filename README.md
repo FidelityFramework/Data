@@ -74,6 +74,7 @@ match Toml.parse toml with
 ```fsharp
 module Toml =
     val parse         : string -> Result<TomlDocument, string>
+    val parseWithOrder: string -> Result<TomlDocumentWithOrder, string>
     val serialize     : TomlDocument -> string
     val getString     : string -> TomlDocument -> string option
     val getInt        : string -> TomlDocument -> int64 option
@@ -83,6 +84,11 @@ module Toml =
     val getTable      : string -> TomlDocument -> TomlTable option
     val getValue      : string -> TomlDocument -> TomlValue option
 ```
+
+`parseWithOrder` uses the same parser and returns `Document` together with
+`DeclarationPaths` in source order. It retains ordering before tables become maps,
+including nested inline declarations. Consumers that use declaration order for
+provenance can read it without reparsing source text or matching comments.
 
 ## XML Module
 
