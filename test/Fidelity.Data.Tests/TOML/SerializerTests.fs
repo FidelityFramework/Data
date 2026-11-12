@@ -346,7 +346,7 @@ y = 2
 """
             let _, _, serialized = roundTrip input
             // Sections should be separated by blank lines
-            Expect.stringContains serialized "\n\n[" "Sections should be separated by blank lines"
+            Expect.stringContains serialized (System.Environment.NewLine + System.Environment.NewLine + "[") "Sections should be separated by blank lines"
         }
 
         test "serialize value - string" {
