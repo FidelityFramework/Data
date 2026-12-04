@@ -1,88 +1,105 @@
-/// CSV parser built with XParsec.
-/// Implements RFC 4180 (Common Format and MIME Type for CSV Files).
-/// BCL-minimal design to support Clef dimensional types.
+/// RFC 4180 CSV parser built on span scanning (zero XParsec).
 namespace Fidelity.Data.CSV
 
-open XParsec
-open XParsec.Parsers
-open XParsec.Combinators
-open XParsec.CharParsers
+open Fidelity.Data.SpanScanner
 
 /// Parser implementation for CSV.
 module CsvParser =
 
-    // ============================================================================
-    // Field Parsers
-    // ============================================================================
-
-    /// Parse a quoted field: "..." with escaped quotes ("").
-    let private pQuotedField =
-        parser {
-            let! _ = pchar '"'
-            let! segments = many (
-                (pstring "\"\"" >>% "\"") <|>
-                (satisfy (fun c -> c <> '"') |>> string)
-            )
-            let! _ = pchar '"'
-            return segments |> Seq.toList |> List.fold (+) ""
-        }
-
-    /// Parse an unquoted field (no delimiter, no quote, no newline).
-    let private pUnquotedField (delim: char) =
-        manyChars (satisfy (fun c -> c <> delim && c <> '"' && c <> '\n' && c <> '\r'))
-
-    /// Parse a single field (quoted or unquoted).
-    let private pField (delim: char) =
-        pQuotedField <|> pUnquotedField delim
-
-    // ============================================================================
-    // Record (Row) Parser
-    // ============================================================================
-
-    /// Parse a single record (row of fields separated by delimiter).
-    let private pRecord (delim: char) =
-        sepBy1 (pField delim) (pchar delim) |>> fun struct (fields, _) -> fields |> Seq.toList
-
-    /// Line ending: CRLF or LF.
-    let private pLineEnd =
-        (pstring "\r\n" >>% ()) <|> (pchar '\n' >>% ())
-
-    /// Optional trailing line ending at EOF.
-    let private pOptLineEnd =
-        opt pLineEnd >>% ()
-
-    // ============================================================================
-    // Document Parser
-    // ============================================================================
-
-    /// Parse the full CSV document with the given config.
-    let private pDocument (config: CsvConfig) =
-        parser {
-            let delim = config.Delimiter
-            if config.HasHeaders then
-                let! headerRow = pRecord delim
-                let! _ = pLineEnd
-                let! rows, _ = sepBy (pRecord delim) pLineEnd
-                let! _ = pOptLineEnd
-                let! _ = eof
-                let dataRows = rows |> Seq.toList |> List.filter (fun r -> not (r.Length = 1 && r.[0] = ""))
-                return { Headers = headerRow; Rows = dataRows }
+    let private parseQuotedField (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        pos <- pos + 1 // skip opening '"'
+        let w = CharWriter(32)
+        let mutable closed = false
+        while not closed && pos < len do
+            let c = s.[pos]
+            if c = '"' then
+                if pos + 1 < len && s.[pos + 1] = '"' then
+                    w.WriteChar '"'
+                    pos <- pos + 2
+                else
+                    pos <- pos + 1
+                    closed <- true
             else
-                let! rows, _ = sepBy (pRecord delim) pLineEnd
-                let! _ = pOptLineEnd
-                let! _ = eof
-                let dataRows = rows |> Seq.toList |> List.filter (fun r -> not (r.Length = 1 && r.[0] = ""))
-                return { Headers = []; Rows = dataRows }
-        }
+                w.WriteChar c
+                pos <- pos + 1
+        if closed then Ok (w.ToString())
+        else Error $"CSV parse error at position {pos}: Unterminated quoted field"
+
+    let private parseField (delim: char) (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        if pos < len && s.[pos] = '"' then
+            parseQuotedField s &pos
+        else
+            let start = pos
+            while pos < len && s.[pos] <> delim && s.[pos] <> '"' && s.[pos] <> '\n' && s.[pos] <> '\r' do
+                pos <- pos + 1
+            Ok (s.Substring(start, pos - start))
+
+    let private parseRecord (delim: char) (s: string) (pos: byref<int>) : Result<string list, string> =
+        let fields = ResizeArray<string>()
+        let mutable err : string option = None
+        let mutable more = true
+        while more && err.IsNone do
+            match parseField delim s &pos with
+            | Error e -> err <- Some e
+            | Ok f ->
+                fields.Add(f)
+                if pos < s.Length && s.[pos] = delim then
+                    pos <- pos + 1
+                else
+                    more <- false
+        match err with
+        | Some e -> Error e
+        | None -> Ok (Seq.toList fields)
+
+    let private tryConsumeNewline (s: string) (pos: byref<int>) : bool =
+        if pos + 1 < s.Length && s.[pos] = '\r' && s.[pos + 1] = '\n' then
+            pos <- pos + 2; true
+        elif pos < s.Length && s.[pos] = '\n' then
+            pos <- pos + 1; true
+        else false
 
     /// Parse a CSV string with the given configuration.
     let parseWith (config: CsvConfig) (input: string) : Result<CsvDocument, string> =
-        let reader = Reader.ofString input ()
-        match pDocument config reader with
-        | Ok result -> Ok result.Parsed
-        | Error err ->
-            let pos = err.Position.Index
-            Error $"CSV parse error at position {pos}: {err.Errors}"
+        let delim = config.Delimiter
+        let mutable pos = 0
+        let len = input.Length
+
+        let parseRows () =
+            let rows = ResizeArray<string list>()
+            let mutable err : string option = None
+            let mutable cont = pos < len
+            while cont && err.IsNone do
+                match parseRecord delim input &pos with
+                | Error e -> err <- Some e
+                | Ok r ->
+                    rows.Add(r)
+                    if tryConsumeNewline input &pos then
+                        if pos >= len then cont <- false
+                    elif pos >= len then
+                        cont <- false
+                    else
+                        err <- Some $"CSV parse error at position {pos}: Unexpected character '{input.[pos]}'"
+            match err with
+            | Some e -> Error e
+            | None ->
+                Ok (rows |> Seq.toList |> List.filter (fun r -> not (r.Length = 1 && r.[0] = "")))
+
+        if config.HasHeaders then
+            match parseRecord delim input &pos with
+            | Error e -> Error e
+            | Ok headerRow ->
+                if not (tryConsumeNewline input &pos) then
+                    Error $"CSV parse error at position {pos}: Expected newline after header row"
+                else
+                    match parseRows () with
+                    | Error e -> Error e
+                    | Ok dataRows -> Ok { Headers = headerRow; Rows = dataRows }
+        else
+            match parseRows () with
+            | Error e -> Error e
+            | Ok dataRows -> Ok { Headers = []; Rows = dataRows }
 
     /// Parse a CSV string with default configuration (comma-delimited, with headers).
     let parse (input: string) : Result<CsvDocument, string> =

@@ -1,470 +1,422 @@
-/// TOML 1.0.0 compliant parser built with XParsec.
-/// BCL-minimal design to support Clef dimensional types.
-/// See: https://toml.io/en/v1.0.0
+/// TOML 1.0.0 compliant parser built on span scanning (zero XParsec).
+/// Preserves exact declaration paths (`parseWithOrder`) and all RFC/TOML 1.0.0 guards.
 namespace Fidelity.Data.TOML
 
-open XParsec
-open XParsec.Parsers
-open XParsec.Combinators
-open XParsec.CharParsers
-
-#nowarn "40" // Recursive value definitions
+open System
+open System.Globalization
+open Fidelity.Data.SpanScanner
 
 /// Parser implementation for TOML.
 module TomlParser =
 
-    // ============================================================================
-    // Helpers - BCL-minimal string building
-    // ============================================================================
+    let inline private isBareKeyChar (c: char) =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '-'
 
-    /// Concatenate a list of strings
-    let private concatStrings (parts: string list) : string =
-        parts |> List.fold (+) ""
+    let private tryConsumeNewline (s: string) (pos: byref<int>) : bool =
+        if pos + 1 < s.Length && s.[pos] = '\r' && s.[pos + 1] = '\n' then
+            pos <- pos + 2; true
+        elif pos < s.Length && s.[pos] = '\n' then
+            pos <- pos + 1; true
+        else false
 
-    /// Convert char list to string
-    let private charsToString (chars: char list) : string =
-        chars |> List.toArray |> System.String
+    let private skipComment (s: string) (pos: byref<int>) =
+        if pos < s.Length && s.[pos] = '#' then
+            while pos < s.Length && s.[pos] <> '\n' && s.[pos] <> '\r' do
+                pos <- pos + 1
 
-    // ============================================================================
-    // Whitespace and Comments
-    // ============================================================================
+    let private skipWsComment (s: string) (pos: byref<int>) =
+        skipInlineWs s &pos
+        skipComment s &pos
 
-    /// Whitespace: space or tab (no newlines).
-    let private pWs =
-        skipManySatisfies (fun c -> c = ' ' || c = '\t')
+    let private expectLineEnd (s: string) (pos: byref<int>) : Result<unit, string> =
+        skipWsComment s &pos
+        if pos >= s.Length then Ok ()
+        elif tryConsumeNewline s &pos then Ok ()
+        else Error $"Parse error at position {pos}: Expected newline or end of input"
 
-    /// Newline: \n or \r\n
-    let private pNewline =
-        (pstring "\r\n" >>% ()) <|> (pchar '\n' >>% ())
+    let private skipBlankLines (s: string) (pos: byref<int>) =
+        let mutable cont = true
+        while cont && pos < s.Length do
+            let saved = pos
+            skipWsComment s &pos
+            if not (tryConsumeNewline s &pos) then
+                pos <- saved
+                cont <- false
 
-    /// Comment: # followed by anything until newline
-    let private pComment =
-        pchar '#' >>. skipManySatisfies (fun c -> c <> '\n' && c <> '\r')
-
-    /// Optional whitespace and/or comment before newline
-    let private pWsComment =
-        pWs >>. optional pComment
-
-    /// Newline or end of input
-    let private pNewlineOrEof =
-        (pNewline >>% ()) <|> eof
-
-    /// Optional whitespace/comment followed by newline or eof
-    let private pLineEnd =
-        pWsComment >>. pNewlineOrEof
-
-    /// Skip whitespace, comments, and newlines in arrays/multiline contexts
-    let private pSkipWsAndComments reader =
-        let pWsNl = skipManySatisfies (fun c -> c = ' ' || c = '\t' || c = '\n' || c = '\r')
-        let rec loop () =
-            // Skip whitespace
-            match pWsNl reader with
-            | Ok _ ->
-                // Check for comment
-                match pComment reader with
-                | Ok _ -> loop ()  // Comment found, continue skipping
-                | Error _ -> preturn () reader  // No comment, done
-            | Error e -> Error e
-        loop ()
-
-    /// Skip blank/comment lines
-    let private pSkipBlankLines =
-        skipMany (pWsComment >>. pNewline)
-
-    // ============================================================================
-    // Basic String Parsing
-    // ============================================================================
-
-    let private hexValue (c: char) =
-        if c >= '0' && c <= '9' then int c - int '0'
-        elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
-        else int c - int 'A' + 10
-
-    /// Hex digit parser
-    let private pHexDigit =
-        satisfy (fun c ->
-            (c >= '0' && c <= '9') ||
-            (c >= 'a' && c <= 'f') ||
-            (c >= 'A' && c <= 'F'))
-
-    /// Parse 4-digit unicode escape \uXXXX
-    let private pUnicode4 =
-        parser {
-            let! h0 = pHexDigit
-            let! h1 = pHexDigit
-            let! h2 = pHexDigit
-            let! h3 = pHexDigit
-            let value = (hexValue h0 <<< 12) ||| (hexValue h1 <<< 8) ||| (hexValue h2 <<< 4) ||| hexValue h3
-            return string (char value)
-        }
-
-    /// Parse 8-digit unicode escape \UXXXXXXXX
-    let private pUnicode8 =
-        parser {
-            let! h0 = pHexDigit
-            let! h1 = pHexDigit
-            let! h2 = pHexDigit
-            let! h3 = pHexDigit
-            let! h4 = pHexDigit
-            let! h5 = pHexDigit
-            let! h6 = pHexDigit
-            let! h7 = pHexDigit
-            let value =
-                (hexValue h0 <<< 28) ||| (hexValue h1 <<< 24) |||
-                (hexValue h2 <<< 20) ||| (hexValue h3 <<< 16) |||
-                (hexValue h4 <<< 12) ||| (hexValue h5 <<< 8) |||
-                (hexValue h6 <<< 4) ||| hexValue h7
-            // Handle surrogate pairs for values > 0xFFFF
-            if value <= 0xFFFF then
-                return string (char value)
+    let private skipWsAndCommentsMultiline (s: string) (pos: byref<int>) =
+        let mutable cont = true
+        while cont && pos < s.Length do
+            skipWs s &pos
+            if pos < s.Length && s.[pos] = '#' then
+                skipComment s &pos
             else
-                let adjusted = value - 0x10000
-                let high = char (0xD800 + (adjusted >>> 10))
-                let low = char (0xDC00 + (adjusted &&& 0x3FF))
-                return string high + string low
-        }
-
-    /// Escape sequence in basic string
-    let private pEscape =
-        pchar '\\' >>. choice [
-            pchar '"' >>% "\""
-            pchar '\\' >>% "\\"
-            pchar 'b' >>% "\b"
-            pchar 'f' >>% "\f"
-            pchar 'n' >>% "\n"
-            pchar 'r' >>% "\r"
-            pchar 't' >>% "\t"
-            pchar 'u' >>. pUnicode4
-            pchar 'U' >>. pUnicode8
-        ]
-
-    /// Non-escape character in basic string
-    let private pBasicChar =
-        satisfy (fun c -> c <> '"' && c <> '\\' && (c >= '\u0020' || c = '\t'))
-        |>> string
-
-    /// Basic string content (between double quotes)
-    let private pBasicStringContent =
-        many (pEscape <|> pBasicChar)
-        |>> fun parts -> parts |> Seq.toList |> concatStrings
-
-    /// Basic string: "..."
-    let private pBasicString =
-        between (pchar '"') (pchar '"') pBasicStringContent
+                cont <- false
 
     // ============================================================================
-    // Multiline Basic String
+    // Strings
     // ============================================================================
 
-    /// Newline in multiline string (normalized to \n)
-    let private pMlNewline =
-        (pstring "\r\n" >>% "\n") <|> (pchar '\n' >>% "\n")
+    let private parseHexN (s: string) (pos: byref<int>) (count: int) : Result<int, string> =
+        if pos + count > s.Length then Error $"Parse error at position {pos}: Incomplete unicode escape"
+        else
+            let mutable acc = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < count && ok do
+                let c = s.[pos + i]
+                if isHexDigit c then acc <- (acc <<< 4) ||| hexValue c
+                else ok <- false
+                i <- i + 1
+            if ok then pos <- pos + count; Ok acc
+            else Error $"Parse error at position {pos}: Invalid unicode escape"
 
-    /// Line ending backslash (trim following whitespace and newlines)
-    let private pLineEndingBackslash =
-        pchar '\\' >>. pWs >>. pMlNewline >>.
-        skipManySatisfies (fun c -> c = ' ' || c = '\t' || c = '\n' || c = '\r')
-        >>% ""
+    let private parseEscape (s: string) (pos: byref<int>) (w: CharWriter) : Result<unit, string> =
+        pos <- pos + 1 // skip '\'
+        if pos >= s.Length then Error $"Parse error at position {pos}: Unterminated escape"
+        else
+            let c = s.[pos]
+            pos <- pos + 1
+            match c with
+            | '"'  -> w.WriteChar '"'; Ok ()
+            | '\\' -> w.WriteChar '\\'; Ok ()
+            | 'b'  -> w.WriteChar '\b'; Ok ()
+            | 'f'  -> w.WriteChar '\f'; Ok ()
+            | 'n'  -> w.WriteChar '\n'; Ok ()
+            | 'r'  -> w.WriteChar '\r'; Ok ()
+            | 't'  -> w.WriteChar '\t'; Ok ()
+            | 'u'  ->
+                match parseHexN s &pos 4 with
+                | Ok v -> w.WriteChar (char v); Ok ()
+                | Error e -> Error e
+            | 'U'  ->
+                match parseHexN s &pos 8 with
+                | Error e -> Error e
+                | Ok v ->
+                    if v <= 0xFFFF then w.WriteChar (char v)
+                    else
+                        let adj = v - 0x10000
+                        w.WriteChar (char (0xD800 + (adj >>> 10)))
+                        w.WriteChar (char (0xDC00 + (adj &&& 0x3FF)))
+                    Ok ()
+            | _ -> Error $"Parse error at position {pos - 1}: Invalid escape sequence '\\{c}'"
 
-    /// Multiline basic string content
-    let private pMlBasicStringContent =
-        many (choice [
-            pLineEndingBackslash
-            pMlNewline
-            pEscape
-            pBasicChar
-            (pstring "\"\"" .>> notFollowedBy (pchar '"')) >>% "\"\""
-            (pchar '"' .>> notFollowedBy (pchar '"')) >>% "\""
-        ])
-        |>> fun parts -> parts |> Seq.toList |> concatStrings
+    let private parseBasicString (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        pos <- pos + 1 // skip '"'
+        let w = CharWriter(32)
+        let mutable err : string option = None
+        let mutable closed = false
+        while not closed && err.IsNone do
+            if pos >= len then err <- Some $"Parse error at position {pos}: Unterminated basic string"
+            else
+                let c = s.[pos]
+                if c = '"' then pos <- pos + 1; closed <- true
+                elif c = '\\' then
+                    match parseEscape s &pos w with Ok () -> () | Error e -> err <- Some e
+                elif c >= '\u0020' || c = '\t' then
+                    w.WriteChar c
+                    pos <- pos + 1
+                else
+                    err <- Some $"Parse error at position {pos}: Invalid character in basic string"
+        match err with Some e -> Error e | None -> Ok (w.ToString())
 
-    /// Multiline basic string: """..."""
-    let private pMlBasicString =
-        pstring "\"\"\"" >>.
-        optional pMlNewline >>.
-        pMlBasicStringContent .>>
-        pstring "\"\"\""
+    let private parseMlBasicString (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        pos <- pos + 3 // skip '"""'
+        tryConsumeNewline s &pos |> ignore
+        let w = CharWriter(64)
+        let mutable err : string option = None
+        let mutable closed = false
+        while not closed && err.IsNone do
+            if pos >= len then err <- Some $"Parse error at position {pos}: Unterminated multiline basic string"
+            elif startsWithAt s pos "\"\"\"" then
+                // Up to two extra quotes immediately before closing """ are allowed by TOML 1.0
+                if startsWithAt s pos "\"\"\"\"\"" then
+                    w.WriteString "\"\""
+                    pos <- pos + 5
+                elif startsWithAt s pos "\"\"\"\"" then
+                    w.WriteChar '"'
+                    pos <- pos + 4
+                else
+                    pos <- pos + 3
+                closed <- true
+            elif s.[pos] = '\\' then
+                // Check line-ending backslash
+                let saved = pos
+                pos <- pos + 1
+                skipInlineWs s &pos
+                if tryConsumeNewline s &pos then
+                    skipWs s &pos
+                else
+                    pos <- saved
+                    match parseEscape s &pos w with Ok () -> () | Error e -> err <- Some e
+            elif tryConsumeNewline s &pos then
+                w.WriteChar '\n'
+            else
+                let c = s.[pos]
+                if c >= '\u0020' || c = '\t' then
+                    w.WriteChar c
+                    pos <- pos + 1
+                else
+                    err <- Some $"Parse error at position {pos}: Invalid character in multiline basic string"
+        match err with Some e -> Error e | None -> Ok (w.ToString())
 
-    // ============================================================================
-    // Literal Strings
-    // ============================================================================
+    let private parseLiteralString (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        pos <- pos + 1 // skip '\''
+        let start = pos
+        let mutable err : string option = None
+        while pos < len && s.[pos] <> '\'' && err.IsNone do
+            let c = s.[pos]
+            if c >= '\u0020' || c = '\t' then pos <- pos + 1
+            else err <- Some $"Parse error at position {pos}: Invalid character in literal string"
+        match err with
+        | Some e -> Error e
+        | None when pos >= len -> Error $"Parse error at position {pos}: Unterminated literal string"
+        | None ->
+            let res = s.Substring(start, pos - start)
+            pos <- pos + 1
+            Ok res
 
-    /// Literal string content (no escapes, no single quote)
-    let private pLiteralChar =
-        satisfy (fun c -> c <> '\'' && (c >= '\u0020' || c = '\t'))
-
-    /// Literal string: '...'
-    let private pLiteralString =
-        between (pchar '\'') (pchar '\'') (manyChars pLiteralChar)
-
-    /// Multiline literal string: '''...'''
-    let private pMlLiteralString =
-        parser {
-            let! _ = pstring "'''"
-            let! _ = optional pMlNewline
-            let! content, _ = manyCharsTill anyChar (pstring "'''")
-            return content
-        }
-
-    // ============================================================================
-    // String (all types)
-    // ============================================================================
-
-    /// Any TOML string
-    let private pString =
-        choice [
-            pMlBasicString
-            pMlLiteralString
-            pBasicString
-            pLiteralString
-        ]
-
-    // ============================================================================
-    // Integers
-    // ============================================================================
-
-    let private pDecDigit = satisfy (fun c -> c >= '0' && c <= '9')
-
-    /// Remove underscores from number string
-    let private removeUnderscores (s: string) =
-        s.Replace("_", "")
-
-    /// Decimal integer (with optional sign and underscores)
-    let private pDecInteger =
-        parser {
-            let! sign = opt (pchar '+' <|> pchar '-')
-            let! digits = many1Chars (pDecDigit <|> pchar '_')
-            let numStr = removeUnderscores digits
-            let value = int64 numStr
-            return match sign with ValueSome '-' -> -value | _ -> value
-        }
-
-    /// Hex integer: 0x...
-    let private pHexInteger =
-        pstring "0x" >>. many1Chars (pHexDigit <|> pchar '_')
-        |>> fun s ->
-            let clean = removeUnderscores s
-            let mutable result = 0L
-            for c in clean do
-                result <- result * 16L + int64 (hexValue c)
-            result
-
-    /// Octal integer: 0o...
-    let private pOctInteger =
-        let pOctDigit = satisfy (fun c -> c >= '0' && c <= '7')
-        pstring "0o" >>. many1Chars (pOctDigit <|> pchar '_')
-        |>> fun s ->
-            let clean = removeUnderscores s
-            let mutable result = 0L
-            for c in clean do
-                result <- result * 8L + int64 (int c - int '0')
-            result
-
-    /// Binary integer: 0b...
-    let private pBinInteger =
-        let pBinDigit = satisfy (fun c -> c = '0' || c = '1')
-        pstring "0b" >>. many1Chars (pBinDigit <|> pchar '_')
-        |>> fun s ->
-            let clean = removeUnderscores s
-            let mutable result = 0L
-            for c in clean do
-                result <- result * 2L + int64 (int c - int '0')
-            result
-
-    /// Any TOML integer
-    let private pInteger =
-        choice [pHexInteger; pOctInteger; pBinInteger; pDecInteger]
-
-    // ============================================================================
-    // Floats
-    // ============================================================================
-
-    /// Float with exponent and/or fraction
-    let private pFloat =
-        parser {
-            let! sign = opt (pchar '+' <|> pchar '-')
-            let! intPart = many1Chars (pDecDigit <|> pchar '_')
-            let! fracPart = opt (pchar '.' >>. many1Chars (pDecDigit <|> pchar '_'))
-            let! expPart = opt (parser {
-                let! _ = pchar 'e' <|> pchar 'E'
-                let! expSign = opt (pchar '+' <|> pchar '-')
-                let! expDigits = many1Chars (pDecDigit <|> pchar '_')
-                return (expSign, removeUnderscores expDigits)
-            })
-
-            // Must have either fraction or exponent (or both) to be a float
-            match fracPart, expPart with
-            | ValueNone, ValueNone -> return! fail (Message "Expected float")
-            | _ ->
-                let signStr = match sign with ValueSome '-' -> "-" | _ -> ""
-                let intStr = removeUnderscores intPart
-                let fracStr = match fracPart with ValueSome f -> "." + removeUnderscores f | ValueNone -> ""
-                let expStr =
-                    match expPart with
-                    | ValueSome (expSign, digits) ->
-                        let s = match expSign with ValueSome '-' -> "-" | _ -> ""
-                        "e" + s + digits
-                    | ValueNone -> ""
-                let numStr = signStr + intStr + fracStr + expStr
-                return float numStr
-        }
-
-    /// Special float values
-    let private pSpecialFloat =
-        choice [
-            pstring "inf" >>% infinity
-            pstring "+inf" >>% infinity
-            pstring "-inf" >>% -infinity
-            pstring "nan" >>% nan
-            pstring "+nan" >>% nan
-            pstring "-nan" >>% nan
-        ]
-
-    /// Any TOML float
-    let private pFloatValue = pSpecialFloat <|> pFloat
-
-    // ============================================================================
-    // Boolean
-    // ============================================================================
-
-    let private pBoolean reader =
-        ((pstring "true" >>% true) <|> (pstring "false" >>% false)) reader
-
-    // ============================================================================
-    // Date/Time
-    // ============================================================================
-
-    let private p2Digits =
-        parser {
-            let! d1 = pDecDigit
-            let! d2 = pDecDigit
-            return int (string d1 + string d2)
-        }
-
-    let private p4Digits =
-        parser {
-            let! d1 = pDecDigit
-            let! d2 = pDecDigit
-            let! d3 = pDecDigit
-            let! d4 = pDecDigit
-            return int (string d1 + string d2 + string d3 + string d4)
-        }
-
-    /// Date: YYYY-MM-DD
-    let private pDate =
-        parser {
-            let! year = p4Digits
-            let! _ = pchar '-'
-            let! month = p2Digits
-            let! _ = pchar '-'
-            let! day = p2Digits
-            return { Year = year; Month = month; Day = day }: TomlLocalDate
-        }
-
-    /// Time: HH:MM:SS[.fraction]
-    let private pTime =
-        parser {
-            let! hour = p2Digits
-            let! _ = pchar ':'
-            let! minute = p2Digits
-            let! _ = pchar ':'
-            let! second = p2Digits
-            let! frac = opt (pchar '.' >>. many1Chars pDecDigit)
-            let nanos =
-                match frac with
-                | ValueSome f ->
-                    let padded = if f.Length >= 9 then f.Substring(0, 9) else f.PadRight(9, '0')
-                    int padded
-                | ValueNone -> 0
-            return { Hour = hour; Minute = minute; Second = second; Nanosecond = nanos }: TomlLocalTime
-        }
-
-    /// Timezone offset: Z/z or +/-HH:MM
-    let private pOffset =
-        choice [
-            (pchar 'Z' <|> pchar 'z') >>% ValueSome 0
-            parser {
-                let! sign = (pchar '+' >>% 1) <|> (pchar '-' >>% -1)
-                let! hours = p2Digits
-                let! _ = pchar ':'
-                let! minutes = p2Digits
-                return ValueSome (sign * (hours * 60 + minutes))
-            }
-        ]
-
-    /// Offset date-time
-    let private pOffsetDateTime =
-        parser {
-            let! date = pDate
-            let! _ = pchar 'T' <|> pchar 't' <|> pchar ' '
-            let! time = pTime
-            let! offset = pOffset
-            return TomlValue.OffsetDateTime {
-                Year = date.Year; Month = date.Month; Day = date.Day
-                Hour = time.Hour; Minute = time.Minute; Second = time.Second
-                Nanosecond = time.Nanosecond
-                OffsetMinutes = offset
-            }
-        }
-
-    /// Local date-time
-    let private pLocalDateTime =
-        parser {
-            let! date = pDate
-            let! _ = pchar 'T' <|> pchar 't' <|> pchar ' '
-            let! time = pTime
-            return TomlValue.LocalDateTime {
-                Year = date.Year; Month = date.Month; Day = date.Day
-                Hour = time.Hour; Minute = time.Minute; Second = time.Second
-                Nanosecond = time.Nanosecond
-                OffsetMinutes = ValueNone
-            }
-        }
-
-    /// Local date
-    let private pLocalDate = pDate |>> TomlValue.LocalDate
-
-    /// Local time
-    let private pLocalTime = pTime |>> TomlValue.LocalTime
+    let private parseMlLiteralString (s: string) (pos: byref<int>) : Result<string, string> =
+        pos <- pos + 3 // skip "'''"
+        tryConsumeNewline s &pos |> ignore
+        let closeIdx = s.IndexOf("'''", pos, StringComparison.Ordinal)
+        if closeIdx < 0 then Error $"Parse error at position {pos}: Unterminated multiline literal string"
+        else
+            let res = s.Substring(pos, closeIdx - pos)
+            pos <- closeIdx + 3
+            Ok res
 
     // ============================================================================
     // Keys
     // ============================================================================
 
-    /// Bare key: alphanumeric, underscore, dash
-    let private pBareKey =
-        many1Chars (satisfy (fun c ->
-            (c >= 'a' && c <= 'z') ||
-            (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') ||
-            c = '_' || c = '-'))
+    let private parseSimpleKey (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        if pos >= len then Error $"Parse error at position {pos}: Expected key"
+        elif s.[pos] = '"' then parseBasicString s &pos
+        elif s.[pos] = '\'' then parseLiteralString s &pos
+        elif isBareKeyChar s.[pos] then
+            let start = pos
+            while pos < len && isBareKeyChar s.[pos] do pos <- pos + 1
+            Ok (s.Substring(start, pos - start))
+        else Error $"Parse error at position {pos}: Invalid key start '{s.[pos]}'"
 
-    /// Quoted key: basic or literal string
-    let private pQuotedKey = pBasicString <|> pLiteralString
+    let private parseDottedKey (s: string) (pos: byref<int>) : Result<string list, string> =
+        let keys = ResizeArray<string>()
+        let mutable err : string option = None
+        let mutable more = true
+        while more && err.IsNone do
+            skipInlineWs s &pos
+            match parseSimpleKey s &pos with
+            | Error e -> err <- Some e
+            | Ok k ->
+                keys.Add(k)
+                skipInlineWs s &pos
+                if pos < s.Length && s.[pos] = '.' then
+                    pos <- pos + 1
+                else
+                    more <- false
+        match err with Some e -> Error e | None -> Ok (Seq.toList keys)
 
-    /// Simple key: bare or quoted
-    let private pSimpleKey = pBareKey <|> pQuotedKey
+    // ============================================================================
+    // Date/Time & Numbers
+    // ============================================================================
 
-    /// Dotted key: simple keys separated by dots
-    let private pDottedKey =
-        sepBy1 (pWs >>. pSimpleKey .>> pWs) (pchar '.')
-        |>> fun struct (keys, _) -> keys |> Seq.toList
+    let private tryRead2 (s: string) (pos: byref<int>) : int option =
+        if pos + 2 <= s.Length && isAsciiDigit s.[pos] && isAsciiDigit s.[pos + 1] then
+            let v = (int s.[pos] - int '0') * 10 + (int s.[pos + 1] - int '0')
+            pos <- pos + 2
+            Some v
+        else None
 
-    /// Set a nested value, preserving duplicate and closed-inline-table guards.
+    let private tryRead4 (s: string) (pos: byref<int>) : int option =
+        if pos + 4 <= s.Length && isAsciiDigit s.[pos] && isAsciiDigit s.[pos + 1] && isAsciiDigit s.[pos + 2] && isAsciiDigit s.[pos + 3] then
+            let v =
+                (int s.[pos] - int '0') * 1000 + (int s.[pos + 1] - int '0') * 100 +
+                (int s.[pos + 2] - int '0') * 10 + (int s.[pos + 3] - int '0')
+            pos <- pos + 4
+            Some v
+        else None
+
+    let private tryReadDate (s: string) (pos: byref<int>) : TomlLocalDate option =
+        let saved = pos
+        match tryRead4 s &pos with
+        | Some year when pos < s.Length && s.[pos] = '-' ->
+            pos <- pos + 1
+            match tryRead2 s &pos with
+            | Some month when pos < s.Length && s.[pos] = '-' ->
+                pos <- pos + 1
+                match tryRead2 s &pos with
+                | Some day -> Some { Year = year; Month = month; Day = day }
+                | None -> pos <- saved; None
+            | _ -> pos <- saved; None
+        | _ -> pos <- saved; None
+
+    let private tryReadTime (s: string) (pos: byref<int>) : TomlLocalTime option =
+        let saved = pos
+        match tryRead2 s &pos with
+        | Some hour when pos < s.Length && s.[pos] = ':' ->
+            pos <- pos + 1
+            match tryRead2 s &pos with
+            | Some minute when pos < s.Length && s.[pos] = ':' ->
+                pos <- pos + 1
+                match tryRead2 s &pos with
+                | Some second ->
+                    let nanos =
+                        if pos < s.Length && s.[pos] = '.' then
+                            pos <- pos + 1
+                            let fStart = pos
+                            while pos < s.Length && isAsciiDigit s.[pos] do pos <- pos + 1
+                            let frac = s.Substring(fStart, pos - fStart)
+                            if frac.Length = 0 then 0
+                            else
+                                let padded = if frac.Length >= 9 then frac.Substring(0, 9) else frac.PadRight(9, '0')
+                                int padded
+                        else 0
+                    Some { Hour = hour; Minute = minute; Second = second; Nanosecond = nanos }
+                | None -> pos <- saved; None
+            | _ -> pos <- saved; None
+        | _ -> pos <- saved; None
+
+    let private tryReadOffset (s: string) (pos: byref<int>) : int voption =
+        if pos >= s.Length then ValueNone
+        elif s.[pos] = 'Z' || s.[pos] = 'z' then
+            pos <- pos + 1
+            ValueSome 0
+        elif s.[pos] = '+' || s.[pos] = '-' then
+            let saved = pos
+            let sign = if s.[pos] = '+' then 1 else -1
+            pos <- pos + 1
+            match tryRead2 s &pos with
+            | Some hh when pos < s.Length && s.[pos] = ':' ->
+                pos <- pos + 1
+                match tryRead2 s &pos with
+                | Some mm -> ValueSome (sign * (hh * 60 + mm))
+                | None -> pos <- saved; ValueNone
+            | _ -> pos <- saved; ValueNone
+        else ValueNone
+
+    let private tryReadDateTimeOrDateOrTime (s: string) (pos: byref<int>) : TomlValue option =
+        let saved = pos
+        match tryReadDate s &pos with
+        | Some d ->
+            if pos < s.Length && (s.[pos] = 'T' || s.[pos] = 't' || s.[pos] = ' ') then
+                let afterDate = pos
+                pos <- pos + 1
+                match tryReadTime s &pos with
+                | Some t ->
+                    match tryReadOffset s &pos with
+                    | ValueSome off ->
+                        Some (TomlValue.OffsetDateTime {
+                            Year = d.Year; Month = d.Month; Day = d.Day
+                            Hour = t.Hour; Minute = t.Minute; Second = t.Second
+                            Nanosecond = t.Nanosecond; OffsetMinutes = ValueSome off })
+                    | ValueNone ->
+                        Some (TomlValue.LocalDateTime {
+                            Year = d.Year; Month = d.Month; Day = d.Day
+                            Hour = t.Hour; Minute = t.Minute; Second = t.Second
+                            Nanosecond = t.Nanosecond; OffsetMinutes = ValueNone })
+                | None ->
+                    pos <- afterDate
+                    Some (TomlValue.LocalDate d)
+            else
+                Some (TomlValue.LocalDate d)
+        | None ->
+            pos <- saved
+            match tryReadTime s &pos with
+            | Some t -> Some (TomlValue.LocalTime t)
+            | None -> pos <- saved; None
+
+    let private parseNumberOrDate (s: string) (pos: byref<int>) : Result<TomlValue, string> =
+        match tryReadDateTimeOrDateOrTime s &pos with
+        | Some v -> Ok v
+        | None ->
+            if startsWithAt s pos "+inf" then pos <- pos + 4; Ok (TomlValue.Float infinity)
+            elif startsWithAt s pos "-inf" then pos <- pos + 4; Ok (TomlValue.Float -infinity)
+            elif startsWithAt s pos "+nan" || startsWithAt s pos "-nan" then pos <- pos + 4; Ok (TomlValue.Float nan)
+            elif startsWithAt s pos "0x" then
+                pos <- pos + 2
+                let start = pos
+                let mutable acc = 0L
+                let mutable digits = 0
+                while pos < s.Length && (isHexDigit s.[pos] || s.[pos] = '_') do
+                    if s.[pos] <> '_' then
+                        acc <- acc * 16L + int64 (hexValue s.[pos])
+                        digits <- digits + 1
+                    pos <- pos + 1
+                if digits = 0 then Error $"Parse error at position {start}: Expected hex digits"
+                else Ok (TomlValue.Integer acc)
+            elif startsWithAt s pos "0o" then
+                pos <- pos + 2
+                let start = pos
+                let mutable acc = 0L
+                let mutable digits = 0
+                while pos < s.Length && ((s.[pos] >= '0' && s.[pos] <= '7') || s.[pos] = '_') do
+                    if s.[pos] <> '_' then
+                        acc <- acc * 8L + int64 (int s.[pos] - int '0')
+                        digits <- digits + 1
+                    pos <- pos + 1
+                if digits = 0 then Error $"Parse error at position {start}: Expected octal digits"
+                else Ok (TomlValue.Integer acc)
+            elif startsWithAt s pos "0b" then
+                pos <- pos + 2
+                let start = pos
+                let mutable acc = 0L
+                let mutable digits = 0
+                while pos < s.Length && (s.[pos] = '0' || s.[pos] = '1' || s.[pos] = '_') do
+                    if s.[pos] <> '_' then
+                        acc <- acc * 2L + int64 (int s.[pos] - int '0')
+                        digits <- digits + 1
+                    pos <- pos + 1
+                if digits = 0 then Error $"Parse error at position {start}: Expected binary digits"
+                else Ok (TomlValue.Integer acc)
+            else
+                let start = pos
+                let mutable neg = false
+                if pos < s.Length && (s.[pos] = '+' || s.[pos] = '-') then
+                    neg <- s.[pos] = '-'
+                    pos <- pos + 1
+                let intStart = pos
+                while pos < s.Length && (isAsciiDigit s.[pos] || s.[pos] = '_') do pos <- pos + 1
+                if pos = intStart then Error $"Parse error at position {start}: Expected number"
+                else
+                    let mutable isFloat = false
+                    if pos < s.Length && s.[pos] = '.' then
+                        isFloat <- true
+                        pos <- pos + 1
+                        while pos < s.Length && (isAsciiDigit s.[pos] || s.[pos] = '_') do pos <- pos + 1
+                    if pos < s.Length && (s.[pos] = 'e' || s.[pos] = 'E') then
+                        isFloat <- true
+                        pos <- pos + 1
+                        if pos < s.Length && (s.[pos] = '+' || s.[pos] = '-') then pos <- pos + 1
+                        while pos < s.Length && (isAsciiDigit s.[pos] || s.[pos] = '_') do pos <- pos + 1
+                    let raw = s.Substring(start, pos - start).Replace("_", "")
+                    if isFloat then
+                        match Double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture) with
+                        | true, v -> Ok (TomlValue.Float v)
+                        | false, _ -> Error $"Parse error at position {start}: Invalid float '{raw}'"
+                    else
+                        let clean = if raw.StartsWith("+") then raw.Substring(1) else raw
+                        match Int64.TryParse(clean, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) with
+                        | true, v -> Ok (TomlValue.Integer (if neg && v = 0L then 0L else v))
+                        | false, _ -> Error $"Parse error at position {start}: Invalid integer '{raw}'"
+
+    // ============================================================================
+    // Nested table construction (exact TOML 1.0.0 semantics)
+    // ============================================================================
+
     let rec private setNested (keys: string list) (value: TomlValue) (table: TomlTable): Result<TomlTable, string> =
         match keys with
         | [] -> Error "Empty key path"
         | [key] ->
-            if Map.containsKey key table then
-                Error $"Duplicate key: {key}"
-            else
-                Ok (Map.add key value table)
+            if Map.containsKey key table then Error $"Duplicate key: {key}"
+            else Ok (Map.add key value table)
         | key :: rest ->
             match Map.tryFind key table with
             | Some (TomlValue.Table nested) ->
-                match setNested rest value nested with
-                | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
-                | Error e -> Error e
+                setNested rest value nested |> Result.map (fun n -> Map.add key (TomlValue.Table n) table)
             | Some (TomlValue.Array entries) when not (List.isEmpty entries) ->
                 match List.last entries with
                 | TomlValue.Table nested ->
@@ -474,197 +426,211 @@ module TomlParser =
                 | _ -> Error $"Cannot extend non-table array: {key}"
             | Some _ -> Error $"Cannot extend non-table key: {key}"
             | None ->
-                match setNested rest value Map.empty with
-                | Ok nested -> Ok (Map.add key (TomlValue.Table nested) table)
+                setNested rest value Map.empty |> Result.map (fun n -> Map.add key (TomlValue.Table n) table)
+
+    type private ParsedValue = {
+        Value: TomlValue
+        DeclarationPaths: string list list
+    }
+
+    let rec private parseValue (s: string) (pos: byref<int>) : Result<ParsedValue, string> =
+        if pos >= s.Length then Error $"Parse error at position {pos}: Expected value"
+        else
+            let scalar r = r |> Result.map (fun v -> { Value = v; DeclarationPaths = [] })
+            match s.[pos] with
+            | '"' ->
+                if startsWithAt s pos "\"\"\"" then parseMlBasicString s &pos |> Result.map TomlValue.String |> scalar
+                else parseBasicString s &pos |> Result.map TomlValue.String |> scalar
+            | '\'' ->
+                if startsWithAt s pos "'''" then parseMlLiteralString s &pos |> Result.map TomlValue.String |> scalar
+                else parseLiteralString s &pos |> Result.map TomlValue.String |> scalar
+            | 't' when startsWithAt s pos "true" ->
+                pos <- pos + 4; Ok { Value = TomlValue.Boolean true; DeclarationPaths = [] }
+            | 'f' when startsWithAt s pos "false" ->
+                pos <- pos + 5; Ok { Value = TomlValue.Boolean false; DeclarationPaths = [] }
+            | 'i' when startsWithAt s pos "inf" ->
+                pos <- pos + 3; Ok { Value = TomlValue.Float infinity; DeclarationPaths = [] }
+            | 'n' when startsWithAt s pos "nan" ->
+                pos <- pos + 3; Ok { Value = TomlValue.Float nan; DeclarationPaths = [] }
+            | '[' -> parseArray s &pos
+            | '{' -> parseInlineTable s &pos
+            | c when c = '+' || c = '-' || isAsciiDigit c ->
+                parseNumberOrDate s &pos |> scalar
+            | _ -> Error $"Parse error at position {pos}: Expected value"
+
+    and private parseArray (s: string) (pos: byref<int>) : Result<ParsedValue, string> =
+        pos <- pos + 1 // '['
+        skipWsAndCommentsMultiline s &pos
+        if pos < s.Length && s.[pos] = ']' then
+            pos <- pos + 1
+            Ok { Value = TomlValue.Array []; DeclarationPaths = [] }
+        else
+            let values = ResizeArray<ParsedValue>()
+            let mutable err : string option = None
+            let mutable closed = false
+            while not closed && err.IsNone do
+                skipWsAndCommentsMultiline s &pos
+                if pos < s.Length && s.[pos] = ']' then
+                    pos <- pos + 1; closed <- true
+                else
+                    match parseValue s &pos with
+                    | Error e -> err <- Some e
+                    | Ok v ->
+                        values.Add(v)
+                        skipWsAndCommentsMultiline s &pos
+                        if pos < s.Length && s.[pos] = ',' then pos <- pos + 1
+                        elif pos < s.Length && s.[pos] = ']' then pos <- pos + 1; closed <- true
+                        else err <- Some $"Parse error at position {pos}: Expected ',' or ']'"
+            match err with
+            | Some e -> Error e
+            | None ->
+                let list = Seq.toList values
+                Ok { Value = TomlValue.Array (list |> List.map _.Value)
+                     DeclarationPaths = list |> List.collect _.DeclarationPaths }
+
+    and private parseInlineTable (s: string) (pos: byref<int>) : Result<ParsedValue, string> =
+        pos <- pos + 1 // '{'
+        skipInlineWs s &pos
+        if pos < s.Length && s.[pos] = '}' then
+            pos <- pos + 1
+            Ok { Value = TomlValue.InlineTable Map.empty; DeclarationPaths = [] }
+        else
+            let pairs = ResizeArray<string list * ParsedValue>()
+            let mutable err : string option = None
+            let mutable closed = false
+            while not closed && err.IsNone do
+                skipInlineWs s &pos
+                match parseDottedKey s &pos with
+                | Error e -> err <- Some e
+                | Ok keys ->
+                    skipInlineWs s &pos
+                    if pos >= s.Length || s.[pos] <> '=' then
+                        err <- Some $"Parse error at position {pos}: Expected '=' in inline table"
+                    else
+                        pos <- pos + 1
+                        skipInlineWs s &pos
+                        match parseValue s &pos with
+                        | Error e -> err <- Some e
+                        | Ok v ->
+                            pairs.Add(keys, v)
+                            skipInlineWs s &pos
+                            if pos < s.Length && s.[pos] = ',' then pos <- pos + 1
+                            elif pos < s.Length && s.[pos] = '}' then pos <- pos + 1; closed <- true
+                            else err <- Some $"Parse error at position {pos}: Expected ',' or '}}'"
+            match err with
+            | Some e -> Error e
+            | None ->
+                let pairList = Seq.toList pairs
+                let table =
+                    pairList
+                    |> List.fold (fun st (keys, v) -> st |> Result.bind (setNested keys v.Value)) (Ok Map.empty)
+                match table with
+                | Error e -> Error $"Parse error at position {pos}: {e}"
+                | Ok tbl ->
+                    Ok { Value = TomlValue.InlineTable tbl
+                         DeclarationPaths =
+                             [ for keys, v in pairList do
+                                 yield keys
+                                 for p in v.DeclarationPaths do yield keys @ p ] }
+
+    let private parseKeyValuePair (s: string) (pos: byref<int>) : Result<string list * ParsedValue, string> =
+        match parseDottedKey s &pos with
+        | Error e -> Error e
+        | Ok keys ->
+            skipInlineWs s &pos
+            if pos >= s.Length || s.[pos] <> '=' then Error $"Parse error at position {pos}: Expected '='"
+            else
+                pos <- pos + 1
+                skipInlineWs s &pos
+                match parseValue s &pos with
                 | Error e -> Error e
-
-    // ============================================================================
-    // Values (forward reference for recursion)
-    // ============================================================================
-
-    type private ParsedValue =
-        { Value: TomlValue
-          DeclarationPaths: string list list }
-
-    let private scalar parser =
-        parser |>> fun value -> { Value = value; DeclarationPaths = [] }
-
-    let private pValueRef = RefParser<ParsedValue, char, unit, _, _>()
-
-    /// Array: [value, value, ...]
-    let private pArray =
-        parser {
-            let! _ = pchar '['
-            let! _ = pSkipWsAndComments
-            let! values, _ = sepBy (pSkipWsAndComments >>. pValueRef.Parser .>> pSkipWsAndComments) (pchar ',')
-            let! _ = optional (pchar ',')
-            let! _ = pSkipWsAndComments
-            let! _ = pchar ']'
-            let values = values |> Seq.toList
-            return
-                { Value = TomlValue.Array (values |> List.map (fun value -> value.Value))
-                  DeclarationPaths = values |> List.collect (fun value -> value.DeclarationPaths) }
-        }
-
-    /// Key-value pair for inline table
-    let private pInlineKeyValue =
-        parser {
-            let! key = pDottedKey
-            let! _ = pchar '='
-            let! _ = pWs
-            let! value = pValueRef.Parser
-            let! _ = pWs
-            return (key, value)
-        }
-
-    /// Inline table: { key = value, key = value }
-    let private pInlineTable =
-        parser {
-            let! _ = pchar '{'
-            let! _ = pWs
-            let! pairs, _ = sepBy pInlineKeyValue (pchar ',')
-            let! _ = pWs
-            let! _ = pchar '}'
-            let pairs = pairs |> Seq.toList
-            let table =
-                pairs
-                |> List.fold (fun state (keys, value) ->
-                    state |> Result.bind (setNested keys value.Value)) (Ok Map.empty)
-            match table with
-            | Error error -> return! fail (Message error)
-            | Ok table ->
-                return
-                    { Value = TomlValue.InlineTable table
-                      DeclarationPaths =
-                        [ for keys, value in pairs do
-                            yield keys
-                            for path in value.DeclarationPaths do yield keys @ path ] }
-        }
-
-    /// Any TOML value
-    let private pValue =
-        fun (reader: Reader<char, unit, _, _>) ->
-            match reader.Peek() with
-            | ValueSome '"' ->
-                scalar (pMlBasicString <|> pBasicString |>> TomlValue.String) reader
-            | ValueSome '\'' ->
-                scalar (pMlLiteralString <|> pLiteralString |>> TomlValue.String) reader
-            | ValueSome 't' ->
-                scalar (pstring "true" >>% TomlValue.Boolean true) reader
-            | ValueSome 'f' ->
-                scalar (pstring "false" >>% TomlValue.Boolean false) reader
-            | ValueSome '[' ->
-                pArray reader
-            | ValueSome '{' ->
-                pInlineTable reader
-            | ValueSome c when c = 'i' || c = 'n' ->
-                scalar (pSpecialFloat |>> TomlValue.Float) reader
-            | ValueSome c when c = '+' || c = '-' || (c >= '0' && c <= '9') ->
-                scalar (choice [
-                    pOffsetDateTime
-                    pLocalDateTime
-                    pLocalDate
-                    pLocalTime
-                    pFloatValue |>> TomlValue.Float
-                    pInteger |>> TomlValue.Integer
-                ]) reader
-            | _ -> fail (Message "Expected value") reader
-
-    do pValueRef.Set(pValue)
-
-    // ============================================================================
-    // Key-Value Pairs and Tables
-    // ============================================================================
-
-    /// Key-value pair: key = value
-    let private pKeyValuePair =
-        parser {
-            let! keys = pDottedKey
-            let! _ = pWs
-            let! _ = pchar '='
-            let! _ = pWs
-            let! value = pValue
-            return (keys, value)
-        }
-
-    /// Table header: [table.name]
-    let private pTableHeader =
-        parser {
-            let! _ = pchar '['
-            let! _ = pWs
-            let! keys = pDottedKey
-            let! _ = pWs
-            let! _ = pchar ']'
-            return keys
-        }
-
-    /// Array of tables header: [[table.name]]
-    let private pArrayOfTablesHeader =
-        parser {
-            let! _ = pstring "[["
-            let! _ = pWs
-            let! keys = pDottedKey
-            let! _ = pWs
-            let! _ = pstring "]]"
-            return keys
-        }
-
-    // ============================================================================
-    // Document Parsing
-    // ============================================================================
+                | Ok v -> Ok (keys, v)
 
     type private Section =
         | TableSection of path: string list * pairs: (string list * ParsedValue) list
         | ArrayOfTablesSection of path: string list * pairs: (string list * ParsedValue) list
 
-    /// Parse the entire document into sections
-    let private pSections =
-        parser {
-            let! _ = pSkipBlankLines
+    let private parseSections (s: string) : Result<(string list * ParsedValue) list * Section list, string> =
+        let mutable pos = 0
+        let len = s.Length
+        let mutable err : string option = None
 
-            // Parse root key-value pairs
-            let! rootPairs = many (parser {
-                let! pair = pKeyValuePair
-                let! _ = pLineEnd
-                let! _ = pSkipBlankLines
-                return pair
-            })
-
-            // Parse table sections
-            let! sections = many (parser {
-                let! _ = pWs
-                let! header = (pArrayOfTablesHeader |>> fun k -> (k, true)) <|> (pTableHeader |>> fun k -> (k, false))
-                let! _ = pLineEnd
-                let! _ = pSkipBlankLines
-                let! pairs = many (parser {
-                    let! pair = pKeyValuePair
-                    let! _ = pLineEnd
-                    let! _ = pSkipBlankLines
-                    return pair
-                })
-                let (keys, isArray) = header
-                if isArray then
-                    return ArrayOfTablesSection(keys, pairs |> Seq.toList)
+        let parsePairs () =
+            let pairs = ResizeArray<string list * ParsedValue>()
+            let mutable cont = true
+            while cont && err.IsNone do
+                skipBlankLines s &pos
+                let saved = pos
+                skipInlineWs s &pos
+                if pos >= len || s.[pos] = '[' || s.[pos] = '#' then
+                    pos <- saved
+                    cont <- false
                 else
-                    return TableSection(keys, pairs |> Seq.toList)
-            })
+                    pos <- saved
+                    match parseKeyValuePair s &pos with
+                    | Error e -> err <- Some e
+                    | Ok pair ->
+                        match expectLineEnd s &pos with
+                        | Error e -> err <- Some e
+                        | Ok () -> pairs.Add(pair)
+            Seq.toList pairs
 
-            let! _ = pWsComment
-            let! _ = eof
+        let rootPairs = parsePairs ()
+        let sections = ResizeArray<Section>()
+        let mutable moreSections = true
+        while moreSections && err.IsNone do
+            skipBlankLines s &pos
+            let saved = pos
+            skipInlineWs s &pos
+            if pos >= len then
+                moreSections <- false
+            elif startsWithAt s pos "[[" then
+                pos <- pos + 2
+                skipInlineWs s &pos
+                match parseDottedKey s &pos with
+                | Error e -> err <- Some e
+                | Ok keys ->
+                    skipInlineWs s &pos
+                    if not (startsWithAt s pos "]]") then err <- Some $"Parse error at position {pos}: Expected ']]'"
+                    else
+                        pos <- pos + 2
+                        match expectLineEnd s &pos with
+                        | Error e -> err <- Some e
+                        | Ok () ->
+                            let pairs = parsePairs ()
+                            sections.Add(ArrayOfTablesSection(keys, pairs))
+            elif s.[pos] = '[' then
+                pos <- pos + 1
+                skipInlineWs s &pos
+                match parseDottedKey s &pos with
+                | Error e -> err <- Some e
+                | Ok keys ->
+                    skipInlineWs s &pos
+                    if pos >= len || s.[pos] <> ']' then err <- Some $"Parse error at position {pos}: Expected ']'"
+                    else
+                        pos <- pos + 1
+                        match expectLineEnd s &pos with
+                        | Error e -> err <- Some e
+                        | Ok () ->
+                            let pairs = parsePairs ()
+                            sections.Add(TableSection(keys, pairs))
+            else
+                pos <- saved
+                skipWsComment s &pos
+                if pos >= len then moreSections <- false
+                else err <- Some $"Parse error at position {pos}: Unexpected token '{s.[pos]}'"
 
-            return (rootPairs |> Seq.toList, sections |> Seq.toList)
-        }
+        match err with
+        | Some e -> Error e
+        | None -> Ok (rootPairs, Seq.toList sections)
 
-    /// Ensure a table path exists
     let rec private ensureTablePath (keys: string list) (table: TomlTable): Result<TomlTable, string> =
         match keys with
         | [] -> Ok table
         | key :: rest ->
             match Map.tryFind key table with
             | Some (TomlValue.Table nested) ->
-                match ensureTablePath rest nested with
-                | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) table)
-                | Error e -> Error e
+                ensureTablePath rest nested |> Result.map (fun n -> Map.add key (TomlValue.Table n) table)
             | Some (TomlValue.Array entries) when not (List.isEmpty entries) && not (List.isEmpty rest) ->
                 match List.last entries with
                 | TomlValue.Table nested ->
@@ -672,97 +638,74 @@ module TomlParser =
                     |> Result.map (fun updated ->
                         Map.add key (TomlValue.Array (List.take (entries.Length - 1) entries @ [TomlValue.Table updated])) table)
                 | _ -> Error $"Cannot extend non-table array: {key}"
-            | Some (TomlValue.InlineTable _) ->
-                Error $"Cannot extend inline table: {key}"
-            | Some _ ->
-                Error $"Key is not a table: {key}"
+            | Some (TomlValue.InlineTable _) -> Error $"Cannot extend inline table: {key}"
+            | Some _ -> Error $"Key is not a table: {key}"
             | None ->
-                match ensureTablePath rest Map.empty with
-                | Ok nested -> Ok (Map.add key (TomlValue.Table nested) table)
-                | Error e -> Error e
+                ensureTablePath rest Map.empty |> Result.map (fun n -> Map.add key (TomlValue.Table n) table)
 
-    /// Add an array of tables entry
     let rec private addArrayOfTablesEntry (keys: string list) (tableValue: TomlTable) (doc: TomlTable): Result<TomlTable, string> =
         match keys with
         | [] -> Error "Empty key path"
         | [key] ->
             match Map.tryFind key doc with
-            | Some (TomlValue.Array arr) ->
-                let newArr = arr @ [TomlValue.Table tableValue]
-                Ok (Map.add key (TomlValue.Array newArr) doc)
-            | Some _ ->
-                Error $"Key already exists and is not an array: {key}"
-            | None ->
-                Ok (Map.add key (TomlValue.Array [TomlValue.Table tableValue]) doc)
+            | Some (TomlValue.Array arr) -> Ok (Map.add key (TomlValue.Array (arr @ [TomlValue.Table tableValue])) doc)
+            | Some _ -> Error $"Key already exists and is not an array: {key}"
+            | None -> Ok (Map.add key (TomlValue.Array [TomlValue.Table tableValue]) doc)
         | key :: rest ->
             match Map.tryFind key doc with
             | Some (TomlValue.Table nested) ->
-                match addArrayOfTablesEntry rest tableValue nested with
-                | Ok newNested -> Ok (Map.add key (TomlValue.Table newNested) doc)
-                | Error e -> Error e
+                addArrayOfTablesEntry rest tableValue nested |> Result.map (fun n -> Map.add key (TomlValue.Table n) doc)
             | Some (TomlValue.Array arr) when not (List.isEmpty arr) ->
                 match List.last arr with
                 | TomlValue.Table lastTable ->
-                    match addArrayOfTablesEntry rest tableValue lastTable with
-                    | Ok newLast ->
-                        let newArr = (List.take (List.length arr - 1) arr) @ [TomlValue.Table newLast]
-                        Ok (Map.add key (TomlValue.Array newArr) doc)
-                    | Error e -> Error e
+                    addArrayOfTablesEntry rest tableValue lastTable
+                    |> Result.map (fun n -> Map.add key (TomlValue.Array (List.take (arr.Length - 1) arr @ [TomlValue.Table n])) doc)
                 | _ -> Error $"Array element is not a table: {key}"
-            | Some _ ->
-                Error $"Key is not a table or array of tables: {key}"
+            | Some _ -> Error $"Key is not a table or array of tables: {key}"
             | None ->
-                match addArrayOfTablesEntry rest tableValue Map.empty with
-                | Ok nested -> Ok (Map.add key (TomlValue.Table nested) doc)
-                | Error e -> Error e
+                addArrayOfTablesEntry rest tableValue Map.empty |> Result.map (fun n -> Map.add key (TomlValue.Table n) doc)
 
-    /// An ordinary table may be declared once within each enclosing array entry.
     let rec private tableIdentity keys table =
         match keys with
         | [] -> []
         | key :: rest ->
             match Map.tryFind key table with
-            | Some(TomlValue.Table nested) -> (key, None) :: tableIdentity rest nested
-            | Some(TomlValue.Array entries) when not (List.isEmpty entries) ->
+            | Some (TomlValue.Table nested) -> (key, None) :: tableIdentity rest nested
+            | Some (TomlValue.Array entries) when not (List.isEmpty entries) ->
                 match List.last entries with
-                | TomlValue.Table nested -> (key, Some(entries.Length - 1)) :: tableIdentity rest nested
+                | TomlValue.Table nested -> (key, Some (entries.Length - 1)) :: tableIdentity rest nested
                 | _ -> (key, None) :: tableIdentity rest Map.empty
             | _ -> (key, None) :: tableIdentity rest Map.empty
 
-    /// Build the document from parsed sections
     let private buildDocument (rootPairs: (string list * ParsedValue) list) (sections: Section list): Result<TomlDocument, string> =
         let mutable doc: TomlTable = Map.empty
         let mutable error: string option = None
         let mutable explicitTables = Set.empty
 
-        // Add root pairs
         for (keys, value) in rootPairs do
             if error.IsNone then
                 match setNested keys value.Value doc with
                 | Ok newDoc -> doc <- newDoc
                 | Error e -> error <- Some e
 
-        // Process sections
         for section in sections do
             if error.IsNone then
                 match section with
                 | TableSection(path, pairs) ->
                     let identity = tableIdentity path doc
                     if Set.contains identity explicitTables then
-                        error <- Some("Duplicate table: " + String.concat "." path)
+                        error <- Some ("Duplicate table: " + String.concat "." path)
                     else
                         explicitTables <- Set.add identity explicitTables
                         match ensureTablePath path doc with
                         | Ok newDoc -> doc <- newDoc
                         | Error e -> error <- Some e
-
                     if error.IsNone then
                         for (keys, value) in pairs do
                             if error.IsNone then
                                 match setNested (path @ keys) value.Value doc with
                                 | Ok newDoc -> doc <- newDoc
                                 | Error e -> error <- Some e
-
                 | ArrayOfTablesSection(path, pairs) ->
                     let mutable entryTable: TomlTable = Map.empty
                     for (keys, value) in pairs do
@@ -770,21 +713,17 @@ module TomlParser =
                             match setNested keys value.Value entryTable with
                             | Ok newTable -> entryTable <- newTable
                             | Error e -> error <- Some e
-
                     if error.IsNone then
                         match addArrayOfTablesEntry path entryTable doc with
                         | Ok newDoc -> doc <- newDoc
                         | Error e -> error <- Some e
 
-        match error with
-        | Some e -> Error e
-        | None -> Ok doc
+        match error with Some e -> Error e | None -> Ok doc
 
     /// Parse once, retaining source declaration order alongside the document maps.
     let parseWithOrder (input: string): Result<TomlDocumentWithOrder, string> =
-        let reader = Reader.ofString input ()
-        match pSections reader with
-        | Ok { Parsed = (rootPairs, sections) } ->
+        parseSections input
+        |> Result.bind (fun (rootPairs, sections) ->
             buildDocument rootPairs sections
             |> Result.map (fun document ->
                 let declarations prefix (pairs: (string list * ParsedValue) list) =
@@ -799,10 +738,7 @@ module TomlParser =
                               match section with
                               | TableSection(path, pairs) | ArrayOfTablesSection(path, pairs) -> path, pairs
                           yield path
-                          yield! declarations path pairs ] })
-        | Error err ->
-            let pos = err.Position.Index
-            Error $"Parse error at position {pos}: {err.Errors}"
+                          yield! declarations path pairs ] }))
 
     /// Parse a TOML string into a document.
     let parse (input: string): Result<TomlDocument, string> =

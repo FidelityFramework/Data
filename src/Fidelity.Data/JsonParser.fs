@@ -1,271 +1,223 @@
-/// JSON parser built with XParsec.
-/// Implements RFC 8259 (The JavaScript Object Notation Data Interchange Format).
-/// BCL-minimal design to support Clef dimensional types.
+/// RFC 8259 JSON parser built on SIMD span scanning (zero XParsec, zero closures).
 namespace Fidelity.Data.JSON
 
-open XParsec
-open XParsec.Parsers
-open XParsec.Combinators
-open XParsec.CharParsers
-
-#nowarn "40" // Recursive value definitions
+open System
+open Fidelity.Data.SpanScanner
 
 /// Parser implementation for JSON.
 module JsonParser =
 
-    type private ParseState = {
-        Depth: int
-        MaxDepth: int
-        // Collection parsers can backtrack over a failed child. Keep the hard
-        // resource-limit diagnostic in this parse's own state across that rewind.
-        DepthError: string option ref
-    }
-
-    let private withinContainer p =
-        parser {
-            let! state = getUserState
-            if state.Depth >= state.MaxDepth then
-                let! position = getPosition
-                let message = $"Maximum JSON nesting depth of {state.MaxDepth} exceeded"
-                state.DepthError.Value <- Some $"JSON parse error at position {position.Index}: {message}"
-                return! fail (Message message)
+    let private parseHex4 (s: string) (pos: byref<int>) : Result<int, string> =
+        if pos + 4 > s.Length then
+            Error $"JSON parse error at position {pos}: Incomplete unicode escape"
+        else
+            let c0, c1, c2, c3 = s.[pos], s.[pos + 1], s.[pos + 2], s.[pos + 3]
+            if isHexDigit c0 && isHexDigit c1 && isHexDigit c2 && isHexDigit c3 then
+                pos <- pos + 4
+                Ok ((hexValue c0 <<< 12) ||| (hexValue c1 <<< 8) ||| (hexValue c2 <<< 4) ||| hexValue c3)
             else
-                do! setUserState { state with Depth = state.Depth + 1 }
-                let! value = p
-                do! setUserState state
-                return value
-        }
+                Error $"JSON parse error at position {pos}: Invalid unicode escape"
 
-    // ============================================================================
-    // Whitespace
-    // ============================================================================
-
-    let private isJsonWs (c: char) =
-        c = ' ' || c = '\t' || c = '\n' || c = '\r'
-
-    let private pWs = skipManySatisfies isJsonWs
-
-    // ============================================================================
-    // Null, Boolean
-    // ============================================================================
-
-    let private pNull =
-        pstring "null" >>% JsonValue.Null
-
-    let private pTrue =
-        pstring "true" >>% JsonValue.Bool true
-
-    let private pFalse =
-        pstring "false" >>% JsonValue.Bool false
-
-    // ============================================================================
-    // Numbers
-    // ============================================================================
-
-    let private isDigit (c: char) = c >= '0' && c <= '9'
-
-    /// JSON number: optional minus, integer part, optional fraction, optional exponent.
-    let private pNumber =
-        parser {
-            let! chars, _ =
-                manyCharsTill anyChar (
-                    fun (reader: Reader<char, ParseState, _, _>) ->
-                        match reader.Peek() with
-                        | ValueSome c when isDigit c || c = '+' || c = '-' || c = '.' || c = 'e' || c = 'E' ->
-                            fail (Message "still in number") reader
-                        | _ ->
-                            preturn () reader
-                )
-            match JsonNumberLiteral.tryCreate chars with
-            | Ok literal -> return JsonValue.NumberLiteral literal
-            | Error message -> return! fail (Message message)
-        }
-
-    // ============================================================================
-    // Strings
-    // ============================================================================
-
-    let private pHexDigit =
-        satisfy (fun c ->
-            (c >= '0' && c <= '9') ||
-            (c >= 'a' && c <= 'f') ||
-            (c >= 'A' && c <= 'F'))
-
-    let private hexValue (c: char) =
-        if c >= '0' && c <= '9' then int c - int '0'
-        elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
-        else int c - int 'A' + 10
-
-    /// Parse a 4-hex-digit unicode escape: \uXXXX
-    let private pUnicodeEscape =
-        parser {
-            let! d1 = pHexDigit
-            let! d2 = pHexDigit
-            let! d3 = pHexDigit
-            let! d4 = pHexDigit
-            let value = (hexValue d1 <<< 12) ||| (hexValue d2 <<< 8) ||| (hexValue d3 <<< 4) ||| hexValue d4
-            return value
-        }
-
-    /// Parse a single escape sequence after the backslash.
-    let private pEscape =
-        parser {
-            let! c = anyChar
-            match c with
-            | '"' -> return "\""
-            | '\\' -> return "\\"
-            | '/' -> return "/"
-            | 'b' -> return "\b"
-            | 'f' -> return "\f"
-            | 'n' -> return "\n"
-            | 'r' -> return "\r"
-            | 't' -> return "\t"
-            | 'u' ->
-                let! high = pUnicodeEscape
-                // Handle surrogate pairs
-                if high >= 0xD800 && high <= 0xDBFF then
-                    let! _ = pchar '\\'
-                    let! _ = pchar 'u'
-                    let! low = pUnicodeEscape
-                    if low >= 0xDC00 && low <= 0xDFFF then
-                        return string (char high) + string (char low)
+    let private parseString (s: string) (pos: byref<int>) : Result<string, string> =
+        let len = s.Length
+        if pos >= len || s.[pos] <> '"' then
+            Error $"JSON parse error at position {pos}: Expected '\"'"
+        else
+            pos <- pos + 1
+            let firstEnd = scanJsonPlainRunSafe s pos
+            if firstEnd < len && s.[firstEnd] = '"' then
+                // Zero-copy fast path: entire string had no escapes or surrogates!
+                let res = s.Substring(pos, firstEnd - pos)
+                pos <- firstEnd + 1
+                Ok res
+            else
+                let w = CharWriter(max 32 (firstEnd - pos + 16))
+                if firstEnd > pos then w.WriteSlice(s, pos, firstEnd - pos)
+                pos <- firstEnd
+                let mutable err : string option = None
+                let mutable closed = false
+                while not closed && err.IsNone do
+                    if pos >= len then
+                        err <- Some $"JSON parse error at position {pos}: Unterminated string"
                     else
-                        return! fail (Message "A high surrogate must be followed by a low surrogate escape")
-                elif high >= 0xDC00 && high <= 0xDFFF then
-                    return! fail (Message "An unpaired low surrogate is not a Unicode scalar")
+                        let c = s.[pos]
+                        if c = '"' then
+                            pos <- pos + 1
+                            closed <- true
+                        elif c = '\\' then
+                            pos <- pos + 1
+                            if pos >= len then
+                                err <- Some $"JSON parse error at position {pos}: Unterminated escape"
+                            else
+                                let esc = s.[pos]
+                                pos <- pos + 1
+                                match esc with
+                                | '"'  -> w.WriteChar '"'
+                                | '\\' -> w.WriteChar '\\'
+                                | '/'  -> w.WriteChar '/'
+                                | 'b'  -> w.WriteChar '\b'
+                                | 'f'  -> w.WriteChar '\f'
+                                | 'n'  -> w.WriteChar '\n'
+                                | 'r'  -> w.WriteChar '\r'
+                                | 't'  -> w.WriteChar '\t'
+                                | 'u'  ->
+                                    match parseHex4 s &pos with
+                                    | Error e -> err <- Some e
+                                    | Ok high ->
+                                        if high >= 0xD800 && high <= 0xDBFF then
+                                            if pos + 2 <= len && s.[pos] = '\\' && s.[pos + 1] = 'u' then
+                                                pos <- pos + 2
+                                                match parseHex4 s &pos with
+                                                | Error e -> err <- Some e
+                                                | Ok low when low >= 0xDC00 && low <= 0xDFFF ->
+                                                    w.WriteChar (char high)
+                                                    w.WriteChar (char low)
+                                                | Ok _ ->
+                                                    err <- Some $"JSON parse error at position {pos}: A high surrogate must be followed by a low surrogate escape"
+                                            else
+                                                err <- Some $"JSON parse error at position {pos}: A high surrogate must be followed by a low surrogate escape"
+                                        elif high >= 0xDC00 && high <= 0xDFFF then
+                                            err <- Some $"JSON parse error at position {pos}: An unpaired low surrogate is not a Unicode scalar"
+                                        else
+                                            w.WriteChar (char high)
+                                | _ -> err <- Some $"JSON parse error at position {pos - 1}: Invalid escape: \\{esc}"
+                        elif c <= '\u001F' then
+                            err <- Some $"JSON parse error at position {pos}: Unescaped control character"
+                        elif c >= '\uD800' && c <= '\uDBFF' then
+                            if pos + 1 < len && s.[pos + 1] >= '\uDC00' && s.[pos + 1] <= '\uDFFF' then
+                                w.WriteChar c
+                                w.WriteChar s.[pos + 1]
+                                pos <- pos + 2
+                            else
+                                err <- Some $"JSON parse error at position {pos}: Unpaired high surrogate"
+                        elif c >= '\uDC00' && c <= '\uDFFF' then
+                            err <- Some $"JSON parse error at position {pos}: An unpaired low surrogate is not a Unicode scalar"
+                        else
+                            let nextEnd = scanJsonPlainRunSafe s pos
+                            w.WriteSlice(s, pos, nextEnd - pos)
+                            pos <- nextEnd
+                match err with
+                | Some e -> Error e
+                | None -> Ok (w.ToString())
+
+    let private parseNumber (s: string) (pos: byref<int>) : Result<JsonValue, string> =
+        let start = pos
+        let len = s.Length
+        while pos < len && (let c = s.[pos] in isAsciiDigit c || c = '+' || c = '-' || c = '.' || c = 'e' || c = 'E') do
+            pos <- pos + 1
+        let token = s.Substring(start, pos - start)
+        match JsonNumberLiteral.tryCreate token with
+        | Ok literal -> Ok (JsonValue.NumberLiteral literal)
+        | Error message -> Error $"JSON parse error at position {start}: {message}"
+
+    let rec private parseValue (s: string) (pos: byref<int>) (depth: int) (maxDepth: int) : Result<JsonValue, string> =
+        let len = s.Length
+        if pos >= len then
+            Error $"JSON parse error at position {pos}: Unexpected end of input"
+        else
+            match s.[pos] with
+            | '"' ->
+                match parseString s &pos with
+                | Ok str -> Ok (JsonValue.String str)
+                | Error e -> Error e
+            | '{' ->
+                if depth >= maxDepth then
+                    Error $"JSON parse error at position {pos}: Maximum JSON nesting depth of {maxDepth} exceeded"
                 else
-                    return string (char high)
-            | _ -> return! fail (Message $"Invalid escape: \\{c}")
-        }
-
-    /// Parse a JSON string character (not quote, not backslash, not control char).
-    let private pStringChar =
-        parser {
-            let! c = satisfy (fun c -> c <> '"' && c <> '\\' && c > '\u001F')
-            if c >= '\uD800' && c <= '\uDBFF' then
-                let! low = satisfy (fun low -> low >= '\uDC00' && low <= '\uDFFF')
-                return string c + string low
-            elif c >= '\uDC00' && c <= '\uDFFF' then
-                return! fail (Message "An unpaired low surrogate is not a Unicode scalar")
-            else
-                return string c
-        }
-
-    let private isPlainStringChar c =
-        c <> '"' && c <> '\\' && c > '\u001F' && (c < '\uD800' || c > '\uDFFF')
-
-    /// Keep ordinary text contiguous; only escapes and surrogate pairs need decoding.
-    let private pPlainStringRun (reader: Reader<char, ParseState, _, _>) =
-        let start = reader.Index
-        match countMany1Satisfies isPlainStringChar reader with
-        | Ok count -> preturn (reader.Input.SpanSlice(start, int count.Parsed).ToString()) reader
-        | Error error -> Error error
-
-    /// Dispatch once per run, preserving the strict escape and surrogate parsers.
-    let private pStringSegment =
-        fun (reader: Reader<char, ParseState, _, _>) ->
-            match reader.Peek() with
-            | ValueSome c when isPlainStringChar c -> pPlainStringRun reader
-            | ValueSome '\\' -> (pchar '\\' >>. pEscape) reader
-            | _ -> pStringChar reader
-
-    /// Parse a JSON string (the content between quotes).
-    let private pJsonString =
-        pchar '"' >>. many pStringSegment .>> pchar '"'
-        |>> fun parts -> String.concat "" parts
-
-    let private pStringValue =
-        pJsonString |>> JsonValue.String
-
-    // ============================================================================
-    // Recursive structures (Object, Array)
-    // ============================================================================
-
-    let private pValueRef = RefParser<JsonValue, char, ParseState, _, _>()
-
-    /// Array: [ value, value, ... ]
-    let private pArray =
-        parser {
-            let! _ = pchar '['
-            let! _ = pWs
-            let! items, _ = sepBy (pWs >>. pValueRef.Parser .>> pWs) (pchar ',')
-            let! _ = pWs
-            let! _ = pchar ']'
-            return JsonValue.Array (items |> Seq.toList)
-        }
-
-    /// Object key-value pair: "key" : value
-    let private pKeyValue =
-        parser {
-            let! _ = pWs
-            let! key = pJsonString
-            let! _ = pWs
-            let! _ = pchar ':'
-            let! _ = pWs
-            let! value = pValueRef.Parser
-            let! _ = pWs
-            return (key, value)
-        }
-
-    /// Object: { "key": value, ... }
-    let private pObject =
-        parser {
-            let! _ = pchar '{'
-            let! _ = pWs
-            let! pairs, _ = sepBy pKeyValue (pchar ',')
-            let! _ = pWs
-            let! _ = pchar '}'
-            return JsonValue.Object (pairs |> Seq.toList)
-        }
-
-    // ============================================================================
-    // Value (any JSON value)
-    // ============================================================================
-
-    let private pValue =
-        fun (reader: Reader<char, ParseState, _, _>) ->
-            match reader.Peek() with
-            | ValueSome '"' -> pStringValue reader
-            | ValueSome '{' -> withinContainer pObject reader
-            | ValueSome '[' -> withinContainer pArray reader
-            | ValueSome 't' -> pTrue reader
-            | ValueSome 'f' -> pFalse reader
-            | ValueSome 'n' -> pNull reader
-            | ValueSome c when c = '-' || isDigit c -> pNumber reader
-            | ValueSome c -> fail (Message $"Unexpected character: '{c}'") reader
-            | ValueNone -> fail (Message "Unexpected end of input") reader
-
-    do pValueRef.Set(pValue)
-
-    // ============================================================================
-    // Document
-    // ============================================================================
-
-    let private pDocument =
-        parser {
-            let! _ = pWs
-            let! value = pValue
-            let! _ = pWs
-            let! _ = eof
-            return value
-        }
+                    pos <- pos + 1
+                    skipWs s &pos
+                    if pos < len && s.[pos] = '}' then
+                        pos <- pos + 1
+                        Ok (JsonValue.Object [])
+                    else
+                        let pairs = ResizeArray<string * JsonValue>()
+                        let mutable err : string option = None
+                        let mutable doneObj = false
+                        while not doneObj && err.IsNone do
+                            skipWs s &pos
+                            match parseString s &pos with
+                            | Error e -> err <- Some e
+                            | Ok key ->
+                                skipWs s &pos
+                                if pos >= len || s.[pos] <> ':' then
+                                    err <- Some $"JSON parse error at position {pos}: Expected ':'"
+                                else
+                                    pos <- pos + 1
+                                    skipWs s &pos
+                                    match parseValue s &pos (depth + 1) maxDepth with
+                                    | Error e -> err <- Some e
+                                    | Ok v ->
+                                        pairs.Add(key, v)
+                                        skipWs s &pos
+                                        if pos < len && s.[pos] = ',' then
+                                            pos <- pos + 1
+                                        elif pos < len && s.[pos] = '}' then
+                                            pos <- pos + 1
+                                            doneObj <- true
+                                        else
+                                            err <- Some $"JSON parse error at position {pos}: Expected ',' or '}}'"
+                        match err with
+                        | Some e -> Error e
+                        | None -> Ok (JsonValue.Object (Seq.toList pairs))
+            | '[' ->
+                if depth >= maxDepth then
+                    Error $"JSON parse error at position {pos}: Maximum JSON nesting depth of {maxDepth} exceeded"
+                else
+                    pos <- pos + 1
+                    skipWs s &pos
+                    if pos < len && s.[pos] = ']' then
+                        pos <- pos + 1
+                        Ok (JsonValue.Array [])
+                    else
+                        let items = ResizeArray<JsonValue>()
+                        let mutable err : string option = None
+                        let mutable doneArr = false
+                        while not doneArr && err.IsNone do
+                            skipWs s &pos
+                            match parseValue s &pos (depth + 1) maxDepth with
+                            | Error e -> err <- Some e
+                            | Ok v ->
+                                items.Add(v)
+                                skipWs s &pos
+                                if pos < len && s.[pos] = ',' then
+                                    pos <- pos + 1
+                                elif pos < len && s.[pos] = ']' then
+                                    pos <- pos + 1
+                                    doneArr <- true
+                                else
+                                    err <- Some $"JSON parse error at position {pos}: Expected ',' or ']'"
+                        match err with
+                        | Some e -> Error e
+                        | None -> Ok (JsonValue.Array (Seq.toList items))
+            | 't' ->
+                if startsWithAt s pos "true" then pos <- pos + 4; Ok (JsonValue.Bool true)
+                else Error $"JSON parse error at position {pos}: Expected 'true'"
+            | 'f' ->
+                if startsWithAt s pos "false" then pos <- pos + 5; Ok (JsonValue.Bool false)
+                else Error $"JSON parse error at position {pos}: Expected 'false'"
+            | 'n' ->
+                if startsWithAt s pos "null" then pos <- pos + 4; Ok JsonValue.Null
+                else Error $"JSON parse error at position {pos}: Expected 'null'"
+            | c when c = '-' || isAsciiDigit c ->
+                parseNumber s &pos
+            | c ->
+                Error $"JSON parse error at position {pos}: Unexpected character: '{c}'"
 
     /// Parse with a nonnegative nesting limit, counting open arrays and objects.
     let parseWithMaxDepth (maxDepth: int) (input: string) : Result<JsonValue, string> =
         if maxDepth < 0 then Error "Maximum JSON nesting depth must be nonnegative."
         elif isNull input then Error "JSON input must not be null."
         else
-            let state = { Depth = 0; MaxDepth = maxDepth; DepthError = ref None }
-            let reader = Reader.ofString input state
-            let parsed = pDocument reader
-            match state.DepthError.Value with
-            | Some message -> Error message
-            | None ->
-                match parsed with
-                | Ok result -> Ok result.Parsed
-                | Error err ->
-                    let pos = err.Position.Index
-                    Error $"JSON parse error at position {pos}: {err.Errors}"
+            let mutable pos = 0
+            skipWs input &pos
+            match parseValue input &pos 0 maxDepth with
+            | Error e -> Error e
+            | Ok value ->
+                skipWs input &pos
+                if pos <> input.Length then
+                    Error $"JSON parse error at position {pos}: Unexpected trailing character '{input.[pos]}'"
+                else
+                    Ok value
 
     /// Parse a JSON string, limiting open arrays and objects to 64 levels.
     let parse (input: string) : Result<JsonValue, string> =

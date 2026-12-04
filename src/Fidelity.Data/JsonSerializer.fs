@@ -12,24 +12,33 @@ module JsonSerializer =
     // String Escaping
     // =========================================================================
 
-    /// Escape a string for JSON output.
-    let private escapeString (s: string) : string =
-        let sb = StringBuilder(s.Length + 2)
+    /// Write an escaped JSON string directly into an existing StringBuilder (bulk-copying plain runs).
+    let private writeEscapedString (sb: StringBuilder) (s: string) : unit =
         sb.Append('"') |> ignore
-        for c in s do
-            match c with
-            | '"' -> sb.Append("\\\"") |> ignore
-            | '\\' -> sb.Append("\\\\") |> ignore
-            | '\b' -> sb.Append("\\b") |> ignore
-            | '\f' -> sb.Append("\\f") |> ignore
-            | '\n' -> sb.Append("\\n") |> ignore
-            | '\r' -> sb.Append("\\r") |> ignore
-            | '\t' -> sb.Append("\\t") |> ignore
-            | c when c < '\u0020' ->
-                sb.Append($"\\u{int c:X4}") |> ignore
-            | c -> sb.Append(c) |> ignore
+        let len = s.Length
+        let mutable i = 0
+        let mutable runStart = 0
+        while i < len do
+            let c = s.[i]
+            if c = '"' || c = '\\' || c < '\u0020' then
+                if i > runStart then
+                    sb.Append(s, runStart, i - runStart) |> ignore
+                match c with
+                | '"' -> sb.Append("\\\"") |> ignore
+                | '\\' -> sb.Append("\\\\") |> ignore
+                | '\b' -> sb.Append("\\b") |> ignore
+                | '\f' -> sb.Append("\\f") |> ignore
+                | '\n' -> sb.Append("\\n") |> ignore
+                | '\r' -> sb.Append("\\r") |> ignore
+                | '\t' -> sb.Append("\\t") |> ignore
+                | _ -> sb.Append($"\\u{int c:X4}") |> ignore
+                i <- i + 1
+                runStart <- i
+            else
+                i <- i + 1
+        if len > runStart then
+            sb.Append(s, runStart, len - runStart) |> ignore
         sb.Append('"') |> ignore
-        sb.ToString()
 
     // =========================================================================
     // Number Formatting
@@ -59,7 +68,7 @@ module JsonSerializer =
         | JsonValue.Bool false -> sb.Append("false") |> ignore
         | JsonValue.Number n -> sb.Append(formatNumber n) |> ignore
         | JsonValue.NumberLiteral literal -> sb.Append(JsonNumberLiteral.text literal) |> ignore
-        | JsonValue.String s -> sb.Append(escapeString s) |> ignore
+        | JsonValue.String s -> writeEscapedString sb s
         | JsonValue.Array items ->
             sb.Append('[') |> ignore
             items |> List.iteri (fun i item ->
@@ -70,7 +79,7 @@ module JsonSerializer =
             sb.Append('{') |> ignore
             pairs |> List.iteri (fun i (key, value) ->
                 if i > 0 then sb.Append(',') |> ignore
-                sb.Append(escapeString key) |> ignore
+                writeEscapedString sb key
                 sb.Append(':') |> ignore
                 serializeValue sb value)
             sb.Append('}') |> ignore
@@ -93,7 +102,7 @@ module JsonSerializer =
             | JsonValue.Bool false -> sb.Append("false") |> ignore
             | JsonValue.Number n -> sb.Append(formatNumber n) |> ignore
             | JsonValue.NumberLiteral literal -> sb.Append(JsonNumberLiteral.text literal) |> ignore
-            | JsonValue.String s -> sb.Append(escapeString s) |> ignore
+            | JsonValue.String s -> writeEscapedString sb s
             | JsonValue.Array [] -> sb.Append("[]") |> ignore
             | JsonValue.Array items ->
                 sb.AppendLine("[") |> ignore
@@ -108,7 +117,9 @@ module JsonSerializer =
                 sb.AppendLine("{") |> ignore
                 pairs |> List.iteri (fun i (key, value) ->
                     if i > 0 then sb.AppendLine(",") |> ignore
-                    sb.Append(innerPrefix).Append(escapeString key).Append(": ") |> ignore
+                    sb.Append(innerPrefix) |> ignore
+                    writeEscapedString sb key
+                    sb.Append(": ") |> ignore
                     go (indent + 2) value)
                 sb.AppendLine() |> ignore
                 sb.Append(prefix).Append('}') |> ignore
