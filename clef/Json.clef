@@ -138,10 +138,11 @@ let jsonDecodeEscape (src: int array) (srcLen: int) (pRef: int array) (textPool:
         pRef.[0] <- p
         ok
 
-/// Parse JSON quoted string starting at `"` (`posRef.[0]`). Writes decoded UTF-8 into `textPool`, returning `(outOff, outLen)` in `spanOut.[0..1]`.
-let jsonParseString (src: int array) (srcLen: int) (posRef: int array) (textPool: int array) (meta: int array) (spanOut: int array) : bool =
-    require (posRef.Length >= 1 && meta.Length >= 8 && spanOut.Length >= 2 && srcLen >= 0 && srcLen <= src.Length)
-    let startQ = posRef.[0]
+/// Parse JSON quoted string starting at `"` (`scratch.[0]`). Writes decoded UTF-8 into `textPool`,
+/// returning `(outOff, outLen)` in `scratch.[1..2]` and updated cursor in `scratch.[0]`. Zero inner allocations!
+let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (textPool: int array) (meta: int array) : bool =
+    require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
+    let startQ = scratch.[0]
     if startQ < 0 || startQ >= srcLen || src.[startQ] <> 34 then
         meta.[2] <- FD_ERR_SYNTAX
         meta.[3] <- startQ
@@ -160,12 +161,12 @@ let jsonParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
             else
                 if slen > 0 then Array.blit src p0 textPool dstOff slen
                 meta.[1] <- dstOff + slen
-                spanOut.[0] <- dstOff
-                spanOut.[1] <- slen
-                posRef.[0] <- plainEnd + 1
+                scratch.[1] <- dstOff
+                scratch.[2] <- slen
+                scratch.[0] <- plainEnd + 1
                 true
         else
-            // Slow path: decode escape sequences + \uXXXX surrogate pairs
+            // Slow path: decode escape sequences + \uXXXX surrogate pairs (reuses scratch.[3..4]!)
             let dstStart = meta.[1]
             let tpPos : int array = Array.zeroCreate 1
             tpPos.[0] <- dstStart
@@ -200,9 +201,9 @@ let jsonParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
                         ok <- false
             if ok && doneStr then
                 meta.[1] <- tpPos.[0]
-                spanOut.[0] <- dstStart
-                spanOut.[1] <- tpPos.[0] - dstStart
-                posRef.[0] <- p
+                scratch.[1] <- dstStart
+                scratch.[2] <- tpPos.[0] - dstStart
+                scratch.[0] <- p
                 true
             else
                 if meta.[2] = FD_OK then
@@ -210,16 +211,55 @@ let jsonParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
                     meta.[3] <- p
                 false
 
-let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
-    require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= JSON_MAX_DEPTH)
+/// Skip contiguous ASCII digits `[0-9]*` from `startPos` within `[0 .. srcLen)`.
+let jsonSkipDigits (src: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= src.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos <= srcLen then startPos else srcLen
+    while p < srcLen && fdIsDigit src.[p] do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
+
+/// Single-pass RFC 8259 numeric token scanner & validator (`-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`).
+/// Returns end position `r` (`startPos < r && r <= srcLen`) on valid number, or `-1` on invalid syntax.
+let jsonScanNumber (src: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= src.Length && 0 <= startPos && startPos < srcLen)
+    ensure fun r -> r = -1 || (0 <= r && r <= srcLen)
+    let mutable p = startPos
+    let mutable numOk = true
+    if p < srcLen && src.[p] = 45 then p <- p + 1
+    if p >= srcLen then numOk <- false
+    elif src.[p] = 48 then p <- p + 1
+    elif src.[p] >= 49 && src.[p] <= 57 then
+        p <- jsonSkipDigits src (p + 1) srcLen
+    else numOk <- false
+    if numOk && p < srcLen && src.[p] = 46 then
+        let fracStart = p + 1
+        p <- jsonSkipDigits src fracStart srcLen
+        if p <= fracStart then numOk <- false
+    if numOk && p < srcLen && (src.[p] = 101 || src.[p] = 69) then
+        p <- p + 1
+        if p < srcLen && (src.[p] = 43 || src.[p] = 45) then p <- p + 1
+        let expStart = p
+        p <- jsonSkipDigits src expStart srcLen
+        if p <= expStart then numOk <- false
+    if numOk && p < srcLen && (fdIsDigit src.[p] || src.[p] = 46 || src.[p] = 101 || src.[p] = 69) then
+        numOk <- false
+    if numOk && p > startPos && 0 <= p && p <= srcLen then p else -1
+
+let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+    require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= JSON_MAX_DEPTH)
     decreases (JSON_MAX_DEPTH - depth)
     if depth >= JSON_MAX_DEPTH then
         meta.[2] <- FD_ERR_DEPTH
-        meta.[3] <- posRef.[0]
+        meta.[3] <- scratch.[0]
         -1
     else
-        let p0 = fdSkipWs src posRef.[0] srcLen
-        posRef.[0] <- p0
+        let pCur = scratch.[0]
+        let p0 = if pCur >= 0 && pCur < srcLen && src.[pCur] > 32 then pCur else fdSkipWs src pCur srcLen
+        scratch.[0] <- p0
         if p0 >= srcLen then
             meta.[2] <- FD_ERR_EOF
             meta.[3] <- p0
@@ -227,18 +267,19 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
         else
             let b = src.[p0]
             if b = 34 then
-                let sp : int array = Array.zeroCreate 2
-                if jsonParseString src srcLen posRef textPool meta sp then
-                    jsonAllocNode nodes meta JSON_STRING sp.[0] sp.[1]
+                if jsonParseStringFast src srcLen scratch textPool meta then
+                    jsonAllocNode nodes meta JSON_STRING scratch.[1] scratch.[2]
                 else -1
             elif b = 123 then
                 // Object `{ ... }`
                 let objId = jsonAllocNode nodes meta JSON_OBJECT (-1) 0
                 if objId < 0 then -1
                 else
-                    posRef.[0] <- fdSkipWs src (p0 + 1) srcLen
-                    if posRef.[0] < srcLen && src.[posRef.[0]] = 125 then
-                        posRef.[0] <- posRef.[0] + 1
+                    let pAfterL = p0 + 1
+                    let p1 = if pAfterL < srcLen && src.[pAfterL] > 32 then pAfterL else fdSkipWs src pAfterL srcLen
+                    scratch.[0] <- p1
+                    if p1 < srcLen && src.[p1] = 125 then
+                        scratch.[0] <- p1 + 1
                         objId
                     else
                         let mutable firstId = -1
@@ -246,40 +287,45 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
                         let mutable cnt = 0
                         let mutable ok = true
                         let mutable cont = true
-                        let ksp : int array = Array.zeroCreate 2
                         while ok && cont do
-                            posRef.[0] <- fdSkipWs src posRef.[0] srcLen
-                            if not (jsonParseString src srcLen posRef textPool meta ksp) then
+                            let pk0 = scratch.[0]
+                            let pk = if pk0 >= 0 && pk0 < srcLen && src.[pk0] > 32 then pk0 else fdSkipWs src pk0 srcLen
+                            scratch.[0] <- pk
+                            if not (jsonParseStringFast src srcLen scratch textPool meta) then
                                 ok <- false
                             else
-                                posRef.[0] <- fdSkipWs src posRef.[0] srcLen
-                                if posRef.[0] >= srcLen || src.[posRef.[0]] <> 58 then
+                                let kOff = scratch.[1]
+                                let kLen = scratch.[2]
+                                let pc0 = scratch.[0]
+                                let pc = if pc0 >= 0 && pc0 < srcLen && src.[pc0] > 32 then pc0 else fdSkipWs src pc0 srcLen
+                                if pc >= srcLen || src.[pc] <> 58 then
                                     meta.[2] <- FD_ERR_SYNTAX
-                                    meta.[3] <- posRef.[0]
+                                    meta.[3] <- pc
                                     ok <- false
                                 else
-                                    posRef.[0] <- posRef.[0] + 1
-                                    let valId = jsonParseValue src srcLen posRef nodes textPool meta (depth + 1)
+                                    scratch.[0] <- pc + 1
+                                    let valId = jsonParseValue src srcLen scratch nodes textPool meta (depth + 1)
                                     if valId < 0 then
                                         ok <- false
                                     else
                                         let vo = valId * JSON_NODE_STRIDE
-                                        nodes.[vo + 3] <- ksp.[0]
-                                        nodes.[vo + 4] <- ksp.[1]
+                                        nodes.[vo + 3] <- kOff
+                                        nodes.[vo + 4] <- kLen
                                         nodes.[vo + 5] <- -1
                                         if firstId < 0 then firstId <- valId
                                         else nodes.[lastId * JSON_NODE_STRIDE + 5] <- valId
                                         lastId <- valId
                                         cnt <- cnt + 1
-                                        posRef.[0] <- fdSkipWs src posRef.[0] srcLen
-                                        if posRef.[0] < srcLen && src.[posRef.[0]] = 44 then
-                                            posRef.[0] <- posRef.[0] + 1
-                                        elif posRef.[0] < srcLen && src.[posRef.[0]] = 125 then
-                                            posRef.[0] <- posRef.[0] + 1
+                                        let pn0 = scratch.[0]
+                                        let pn = if pn0 >= 0 && pn0 < srcLen && src.[pn0] > 32 then pn0 else fdSkipWs src pn0 srcLen
+                                        if pn < srcLen && src.[pn] = 44 then
+                                            scratch.[0] <- pn + 1
+                                        elif pn < srcLen && src.[pn] = 125 then
+                                            scratch.[0] <- pn + 1
                                             cont <- false
                                         else
                                             meta.[2] <- FD_ERR_SYNTAX
-                                            meta.[3] <- posRef.[0]
+                                            meta.[3] <- pn
                                             ok <- false
                         if ok then
                             nodes.[objId * JSON_NODE_STRIDE + 1] <- firstId
@@ -291,9 +337,11 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
                 let arrId = jsonAllocNode nodes meta JSON_ARRAY (-1) 0
                 if arrId < 0 then -1
                 else
-                    posRef.[0] <- fdSkipWs src (p0 + 1) srcLen
-                    if posRef.[0] < srcLen && src.[posRef.[0]] = 93 then
-                        posRef.[0] <- posRef.[0] + 1
+                    let pAfterB = p0 + 1
+                    let p1 = if pAfterB < srcLen && src.[pAfterB] > 32 then pAfterB else fdSkipWs src pAfterB srcLen
+                    scratch.[0] <- p1
+                    if p1 < srcLen && src.[p1] = 93 then
+                        scratch.[0] <- p1 + 1
                         arrId
                     else
                         let mutable firstId = -1
@@ -302,7 +350,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
                         let mutable ok = true
                         let mutable cont = true
                         while ok && cont do
-                            let elemId = jsonParseValue src srcLen posRef nodes textPool meta (depth + 1)
+                            let elemId = jsonParseValue src srcLen scratch nodes textPool meta (depth + 1)
                             if elemId < 0 then
                                 ok <- false
                             else
@@ -311,43 +359,40 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
                                 else nodes.[lastId * JSON_NODE_STRIDE + 5] <- elemId
                                 lastId <- elemId
                                 cnt <- cnt + 1
-                                posRef.[0] <- fdSkipWs src posRef.[0] srcLen
-                                if posRef.[0] < srcLen && src.[posRef.[0]] = 44 then
-                                    posRef.[0] <- posRef.[0] + 1
-                                elif posRef.[0] < srcLen && src.[posRef.[0]] = 93 then
-                                    posRef.[0] <- posRef.[0] + 1
+                                let pn0 = scratch.[0]
+                                let pn = if pn0 >= 0 && pn0 < srcLen && src.[pn0] > 32 then pn0 else fdSkipWs src pn0 srcLen
+                                if pn < srcLen && src.[pn] = 44 then
+                                    scratch.[0] <- pn + 1
+                                elif pn < srcLen && src.[pn] = 93 then
+                                    scratch.[0] <- pn + 1
                                     cont <- false
                                 else
                                     meta.[2] <- FD_ERR_SYNTAX
-                                    meta.[3] <- posRef.[0]
+                                    meta.[3] <- pn
                                     ok <- false
                         if ok then
                             nodes.[arrId * JSON_NODE_STRIDE + 1] <- firstId
                             nodes.[arrId * JSON_NODE_STRIDE + 2] <- cnt
                             arrId
                         else -1
-            elif b = 116 && fdStartsWithStr src p0 srcLen "true" then
-                posRef.[0] <- p0 + 4
+            elif b = 116 && p0 + 4 <= srcLen && src.[p0 + 1] = 114 && src.[p0 + 2] = 117 && src.[p0 + 3] = 101 then
+                scratch.[0] <- p0 + 4
                 jsonAllocNode nodes meta JSON_BOOL 1 0
-            elif b = 102 && fdStartsWithStr src p0 srcLen "false" then
-                posRef.[0] <- p0 + 5
+            elif b = 102 && p0 + 5 <= srcLen && src.[p0 + 1] = 97 && src.[p0 + 2] = 108 && src.[p0 + 3] = 115 && src.[p0 + 4] = 101 then
+                scratch.[0] <- p0 + 5
                 jsonAllocNode nodes meta JSON_BOOL 0 0
-            elif b = 110 && fdStartsWithStr src p0 srcLen "null" then
-                posRef.[0] <- p0 + 4
+            elif b = 110 && p0 + 4 <= srcLen && src.[p0 + 1] = 117 && src.[p0 + 2] = 108 && src.[p0 + 3] = 108 then
+                scratch.[0] <- p0 + 4
                 jsonAllocNode nodes meta JSON_NULL 0 0
             elif b = 45 || fdIsDigit b then
-                // Number literal: preserve exact token spelling without converting to float!
-                let mutable p = p0
-                while p < srcLen && (fdIsDigit src.[p] || src.[p] = 45 || src.[p] = 43 || src.[p] = 46 || src.[p] = 101 || src.[p] = 69) do
-                    invariant (p0 <= p && p <= srcLen)
-                    decreases (srcLen - p)
-                    p <- p + 1
-                let nlen = p - p0
-                if not (jsonValidateNumberSlice src p0 nlen) then
+                // Single-pass RFC 8259 number scan + validation (exact token spelling preserved!)
+                let pEnd = if p0 >= 0 && p0 < srcLen then jsonScanNumber src p0 srcLen else -1
+                if pEnd < 0 then
                     meta.[2] <- FD_ERR_INVALID_NUMBER
                     meta.[3] <- p0
                     -1
                 else
+                    let nlen = pEnd - p0
                     let dstOff = meta.[1]
                     if dstOff + nlen > textPool.Length then
                         meta.[2] <- FD_ERR_OVERFLOW
@@ -355,7 +400,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (posRef: int array) (nodes
                     else
                         Array.blit src p0 textPool dstOff nlen
                         meta.[1] <- dstOff + nlen
-                        posRef.[0] <- p
+                        scratch.[0] <- pEnd
                         jsonAllocNode nodes meta JSON_NUM_LIT dstOff nlen
             else
                 meta.[2] <- FD_ERR_SYNTAX
@@ -367,14 +412,14 @@ let jsonParseBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: 
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     jsonReset meta
-    let posRef : int array = Array.zeroCreate 1
-    posRef.[0] <- 0
-    let rootId = jsonParseValue src safeLen posRef nodes textPool meta 0
+    let scratch : int array = Array.zeroCreate 6
+    scratch.[0] <- 0
+    let rootId = jsonParseValue src safeLen scratch nodes textPool meta 0
     if rootId < 0 then
         if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
         meta.[2]
     else
-        let pEnd = fdSkipWs src posRef.[0] safeLen
+        let pEnd = fdSkipWs src scratch.[0] safeLen
         if pEnd <> safeLen then
             meta.[2] <- FD_ERR_SYNTAX
             meta.[3] <- pEnd
@@ -451,27 +496,35 @@ let jsonEmitEscapedBytes (out: int array) (pos: int array) (src: int array) (off
     require (pos.Length >= 1)
     fdEmitByte out pos 34
     if off >= 0 && len > 0 && off + len <= src.Length then
-        let mutable i = 0
-        while i < len do
-            invariant (0 <= i && i <= len)
-            decreases (len - i)
-            let b = src.[off + i]
-            if b = 34 then fdEmitStr out pos "\\\""
-            elif b = 92 then fdEmitStr out pos "\\\\"
-            elif b = 8 then fdEmitStr out pos "\\b"
-            elif b = 12 then fdEmitStr out pos "\\f"
-            elif b = 10 then fdEmitStr out pos "\\n"
-            elif b = 13 then fdEmitStr out pos "\\r"
-            elif b = 9 then fdEmitStr out pos "\\t"
-            elif b < 32 then
-                fdEmitStr out pos "\\u00"
-                let hi = (b >>> 4) &&& 15
-                let lo = b &&& 15
-                fdEmitByte out pos (if hi < 10 then 48 + hi else 87 + hi)
-                fdEmitByte out pos (if lo < 10 then 48 + lo else 87 + lo)
-            else
-                fdEmitByte out pos b
-            i <- i + 1
+        let lim = off + len
+        if lim >= 0 && lim <= src.Length then
+            let mutable p = if off < 0 then 0 elif off <= lim then off else lim
+            while p < lim do
+                invariant (0 <= p && p <= lim)
+                decreases (lim - p)
+                let runEnd = fdScanJsonPlainRun src p lim
+                let safeEnd = if runEnd < p then p elif runEnd <= lim then runEnd else lim
+                if safeEnd > p then
+                    fdEmitSlice out pos src p (safeEnd - p)
+                    p <- safeEnd
+                else
+                    let b = src.[p]
+                    if b = 34 then fdEmitStr out pos "\\\""
+                    elif b = 92 then fdEmitStr out pos "\\\\"
+                    elif b = 8 then fdEmitStr out pos "\\b"
+                    elif b = 12 then fdEmitStr out pos "\\f"
+                    elif b = 10 then fdEmitStr out pos "\\n"
+                    elif b = 13 then fdEmitStr out pos "\\r"
+                    elif b = 9 then fdEmitStr out pos "\\t"
+                    elif b < 32 then
+                        fdEmitStr out pos "\\u00"
+                        let hi = (b >>> 4) &&& 15
+                        let lo = b &&& 15
+                        fdEmitByte out pos (if hi < 10 then 48 + hi else 87 + hi)
+                        fdEmitByte out pos (if lo < 10 then 48 + lo else 87 + lo)
+                    else
+                        fdEmitByte out pos b
+                    p <- p + 1
     fdEmitByte out pos 34
 
 let rec jsonSerializeNode (nodes: int array) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =

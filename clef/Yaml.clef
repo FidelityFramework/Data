@@ -25,6 +25,9 @@ let [<Literal>] YAML_MAPPING = 3
 let [<Literal>] YAML_NODE_STRIDE = 6
 let [<Literal>] YAML_MAX_DEPTH = 64
 
+prove yaml_layout_sound =
+    ensure (YAML_NULL = 0 && YAML_MAPPING = 3 && YAML_NODE_STRIDE = 6 && YAML_MAX_DEPTH = 64)
+
 let yamlReset (meta: int array) : unit =
     require (meta.Length >= 8)
     meta.[0] <- 0
@@ -108,8 +111,8 @@ let yamlSkipBlankAndComments (src: int array) (startPos: int) (srcLen: int) (out
 /// Strip trailing comment (` #...`) and whitespace from a scalar slice `[s..e)` and store into `textPool`.
 let yamlMakeScalar (src: int array) (s0: int) (e0: int) (nodes: int array) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
-    let mutable s = s0
-    let mutable e = e0
+    let mutable s = if s0 < 0 then 0 elif s0 <= src.Length then s0 else src.Length
+    let mutable e = if e0 < s then s elif e0 <= src.Length then e0 else src.Length
     while s < e && fdIsInlineWs src.[s] do s <- s + 1
     while e > s && fdIsInlineWs src.[e - 1] do e <- e - 1
     if s >= e then
@@ -117,40 +120,61 @@ let yamlMakeScalar (src: int array) (s0: int) (e0: int) (nodes: int array) (text
     elif (src.[s] = 34 || src.[s] = 39) && e - s >= 2 && src.[e - 1] = src.[s] then
         let q = src.[s]
         let dstStart = meta.[1]
-        let tpPos : int array = Array.zeroCreate 1
-        tpPos.[0] <- dstStart
-        let mutable i = s + 1
+        let innerS = s + 1
         let lim = e - 1
-        while i < lim do
-            if q = 34 && src.[i] = 92 && i + 1 < lim then
-                let esc = src.[i + 1]
-                if esc = 110 then fdEmitByte textPool tpPos 10
-                elif esc = 114 then fdEmitByte textPool tpPos 13
-                elif esc = 116 then fdEmitByte textPool tpPos 9
-                elif esc = 34 then fdEmitByte textPool tpPos 34
-                elif esc = 92 then fdEmitByte textPool tpPos 92
-                else fdEmitByte textPool tpPos esc
-                i <- i + 2
-            elif q = 39 && src.[i] = 39 && i + 1 < lim && src.[i + 1] = 39 then
-                fdEmitByte textPool tpPos 39
-                i <- i + 2
+        // Fast path: unescaped quoted scalar -> single bulk Array.blit with zero allocation!
+        let escPos = if q = 34 then fdFindByte1 src innerS lim 92 else fdFindByte1 src innerS lim 39
+        if escPos >= lim then
+            let slen = lim - innerS
+            if dstStart + slen > textPool.Length then meta.[2] <- FD_ERR_OVERFLOW; -1
             else
-                fdEmitByte textPool tpPos src.[i]
-                i <- i + 1
-        meta.[1] <- tpPos.[0]
-        yamlAllocNode nodes meta YAML_SCALAR dstStart (tpPos.[0] - dstStart)
+                if slen > 0 then Array.blit src innerS textPool dstStart slen
+                meta.[1] <- dstStart + slen
+                yamlAllocNode nodes meta YAML_SCALAR dstStart slen
+        else
+            let tpPos : int array = Array.zeroCreate 1
+            tpPos.[0] <- dstStart
+            let mutable i = innerS
+            while i < lim do
+                if q = 34 && src.[i] = 92 && i + 1 < lim then
+                    let esc = src.[i + 1]
+                    if esc = 110 then fdEmitByte textPool tpPos 10
+                    elif esc = 114 then fdEmitByte textPool tpPos 13
+                    elif esc = 116 then fdEmitByte textPool tpPos 9
+                    elif esc = 34 then fdEmitByte textPool tpPos 34
+                    elif esc = 92 then fdEmitByte textPool tpPos 92
+                    else fdEmitByte textPool tpPos esc
+                    i <- i + 2
+                elif q = 39 && src.[i] = 39 && i + 1 < lim && src.[i + 1] = 39 then
+                    fdEmitByte textPool tpPos 39
+                    i <- i + 2
+                else
+                    fdEmitByte textPool tpPos src.[i]
+                    i <- i + 1
+            meta.[1] <- tpPos.[0]
+            yamlAllocNode nodes meta YAML_SCALAR dstStart (tpPos.[0] - dstStart)
     else
-        // Strip unquoted trailing ` # comment`
-        let mutable ci = s
+        // Strip unquoted trailing ` # comment` (SIMD for >=16 B slices, inline scalar for short scalars)
+        let limE = if e < 0 then 0 elif e <= src.Length then e else src.Length
+        let mutable ci = if s < 0 then 0 elif s <= limE then s else limE
         let mutable foundHash = -1
-        while ci < e && foundHash < 0 do
-            if src.[ci] = 35 && ci > s && fdIsInlineWs src.[ci - 1] then foundHash <- ci
-            ci <- ci + 1
+        while ci < limE && foundHash < 0 do
+            invariant (0 <= ci && ci <= limE)
+            decreases (limE - ci)
+            if limE - ci >= 16 then
+                let hp = fdFindByte1 src ci limE 35
+                let safeHp = if hp < ci then ci elif hp <= limE then hp else limE
+                if safeHp > ci then ci <- safeHp
+                elif ci > s && fdIsInlineWs src.[ci - 1] then foundHash <- ci; ci <- limE
+                else ci <- ci + 1
+            else
+                if src.[ci] = 35 && ci > s && fdIsInlineWs src.[ci - 1] then foundHash <- ci; ci <- limE
+                else ci <- ci + 1
         if foundHash >= 0 then
             e <- foundHash
             while e > s && fdIsInlineWs src.[e - 1] do e <- e - 1
         let slen = e - s
-        if slen <= 0 || fdBytesEqStr src s slen "~" || fdBytesEqStr src s slen "null" || fdBytesEqStr src s slen "Null" || fdBytesEqStr src s slen "NULL" then
+        if slen <= 0 || (slen = 1 && src.[s] = 126) || (slen = 4 && (fdBytesEqStr src s slen "null" || fdBytesEqStr src s slen "Null" || fdBytesEqStr src s slen "NULL")) then
             yamlAllocNode nodes meta YAML_NULL 0 0
         else
             let dst = meta.[1]
@@ -160,21 +184,37 @@ let yamlMakeScalar (src: int array) (s0: int) (e0: int) (nodes: int array) (text
                 meta.[1] <- dst + slen
                 yamlAllocNode nodes meta YAML_SCALAR dst slen
 
-/// Find unquoted `: ` or trailing `:` in `[s..e)`. Returns index of `:` or `-1`.
+/// Find unquoted `: ` or trailing `:` in `[s..e)` using SIMD jump to `:`, `"`, or `'`. Returns index of `:` or `-1`.
 let yamlFindMappingColon (src: int array) (s: int) (e: int) : int =
-    let mutable i = s
+    ensure fun r -> r >= -1
+    let safeE = if e < 0 then 0 elif e <= src.Length then e else src.Length
+    let mutable i = if s < 0 then 0 elif s <= safeE then s else safeE
     let mutable inQ = 0
     let mutable found = -1
-    while i < e && found < 0 do
-        let b = src.[i]
+    while i < safeE && found < 0 do
+        invariant (0 <= i && i <= safeE && found >= -1)
+        decreases (safeE - i)
         if inQ <> 0 then
-            if b = 92 && inQ = 34 && i + 1 < e then i <- i + 2
+            let b = src.[i]
+            if b = 92 && inQ = 34 && i + 1 < safeE then i <- i + 2
             elif b = inQ then inQ <- 0; i <- i + 1
             else i <- i + 1
         else
-            if b = 34 || b = 39 then inQ <- b; i <- i + 1
-            elif b = 58 && (i + 1 >= e || fdIsInlineWs src.[i + 1]) then found <- i
-            else i <- i + 1
+            if safeE - i >= 16 then
+                let nextI = fdFindByte3 src i safeE 58 34 39
+                let safeNext = if nextI < i then i elif nextI <= safeE then nextI else safeE
+                if safeNext > i then
+                    i <- safeNext
+                else
+                    let b = src.[i]
+                    if b = 34 || b = 39 then inQ <- b; i <- i + 1
+                    elif b = 58 && (i + 1 >= safeE || fdIsInlineWs src.[i + 1]) then found <- i; i <- safeE
+                    else i <- i + 1
+            else
+                let b = src.[i]
+                if b = 34 || b = 39 then inQ <- b; i <- i + 1
+                elif b = 58 && (i + 1 >= safeE || fdIsInlineWs src.[i + 1]) then found <- i; i <- safeE
+                else i <- i + 1
     found
 
 let rec yamlParseFlow (src: int array) (s0: int) (e0: int) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
@@ -279,15 +319,13 @@ let yamlMergeMapping (nodes: int array) (dstMap: int) (srcMap: int) : unit =
             rc <- nxt
             guard <- guard + 1
 
-let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (minIndent: int) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
-    require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= YAML_MAX_DEPTH)
+let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (info: int array) (kOut: int array) (minIndent: int) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+    require (posRef.Length >= 1 && info.Length >= 2 && kOut.Length >= 2 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= YAML_MAX_DEPTH)
     decreases (YAML_MAX_DEPTH - depth)
     if depth >= YAML_MAX_DEPTH then
         meta.[2] <- FD_ERR_DEPTH
         -1
     else
-        let info : int array = Array.zeroCreate 2
-        let kOut : int array = Array.zeroCreate 2
         yamlSkipBlankAndComments src posRef.[0] srcLen info
         posRef.[0] <- info.[0]
         let baseInd = info.[1]
@@ -313,21 +351,23 @@ let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (minIn
                         let colonIdx = if itemStart < lineEnd then yamlFindMappingColon src itemStart lineEnd else -1
                         if itemStart >= lineEnd then
                             posRef.[0] <- afterLine
-                            let child = yamlParseBlock src srcLen posRef (baseInd + 1) nodes textPool meta (depth + 1)
+                            let child = yamlParseBlock src srcLen posRef info kOut (baseInd + 1) nodes textPool meta (depth + 1)
                             if child >= 0 then yamlAppendChild nodes seqId child (-1) 0
                         elif colonIdx >= 0 && src.[itemStart] <> 123 && src.[itemStart] <> 91 then
                             let itemMap = yamlAllocNode nodes meta YAML_MAPPING (-1) 0
                             let itemCol = itemStart - pNext
                             if itemMap >= 0 && yamlCopyTrimmedKey src itemStart colonIdx textPool meta kOut then
+                                let kOff = kOut.[0]
+                                let kLen = kOut.[1]
                                 let vStart = fdSkipInlineWs src (colonIdx + 1) lineEnd
                                 posRef.[0] <- afterLine
                                 let firstVal =
                                     if vStart < lineEnd then yamlParseFlow src vStart lineEnd nodes textPool meta (depth + 1)
-                                    else yamlParseBlock src srcLen posRef (itemCol + 1) nodes textPool meta (depth + 1)
-                                if firstVal >= 0 then yamlAppendChild nodes itemMap firstVal kOut.[0] kOut.[1]
+                                    else yamlParseBlock src srcLen posRef info kOut (itemCol + 1) nodes textPool meta (depth + 1)
+                                if firstVal >= 0 then yamlAppendChild nodes itemMap firstVal kOff kLen
                             yamlSkipBlankAndComments src posRef.[0] srcLen info
                             if itemMap >= 0 && info.[0] < srcLen && info.[1] = itemCol then
-                                let restMap = yamlParseBlock src srcLen posRef itemCol nodes textPool meta (depth + 1)
+                                let restMap = yamlParseBlock src srcLen posRef info kOut itemCol nodes textPool meta (depth + 1)
                                 yamlMergeMapping nodes itemMap restMap
                             if itemMap >= 0 then yamlAppendChild nodes seqId itemMap (-1) 0
                         else
@@ -343,7 +383,6 @@ let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (minIn
                 if mapId < 0 then -1
                 else
                     let mutable cont = true
-                    let peekInfo : int array = Array.zeroCreate 2
                     while cont && posRef.[0] < srcLen do
                         yamlSkipBlankAndComments src posRef.[0] srcLen info
                         let pNext = info.[0]
@@ -357,19 +396,21 @@ let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (minIn
                         else
                             posRef.[0] <- yamlAdvanceEol src lineEnd srcLen
                             if yamlCopyTrimmedKey src kStart colonIdx textPool meta kOut then
+                                let kOff = kOut.[0]
+                                let kLen = kOut.[1]
                                 let vStart = fdSkipInlineWs src (colonIdx + 1) lineEnd
                                 let valId =
                                     if vStart < lineEnd then
                                         yamlParseFlow src vStart lineEnd nodes textPool meta (depth + 1)
                                     else
-                                        yamlSkipBlankAndComments src posRef.[0] srcLen peekInfo
-                                        let pp = peekInfo.[0]
-                                        let pInd = peekInfo.[1]
+                                        yamlSkipBlankAndComments src posRef.[0] srcLen info
+                                        let pp = info.[0]
+                                        let pInd = info.[1]
                                         if pp < srcLen && pInd = baseInd && pp + pInd < srcLen && src.[pp + pInd] = 45 then
-                                            yamlParseBlock src srcLen posRef baseInd nodes textPool meta (depth + 1)
+                                            yamlParseBlock src srcLen posRef info kOut baseInd nodes textPool meta (depth + 1)
                                         else
-                                            yamlParseBlock src srcLen posRef (baseInd + 1) nodes textPool meta (depth + 1)
-                                if valId >= 0 then yamlAppendChild nodes mapId valId kOut.[0] kOut.[1]
+                                            yamlParseBlock src srcLen posRef info kOut (baseInd + 1) nodes textPool meta (depth + 1)
+                                if valId >= 0 then yamlAppendChild nodes mapId valId kOff kLen
                     mapId
             else
                 posRef.[0] <- yamlAdvanceEol src lineEnd0 srcLen
@@ -380,8 +421,10 @@ let yamlParseBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: 
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     yamlReset meta
     let posRef : int array = Array.zeroCreate 1
+    let info : int array = Array.zeroCreate 2
+    let kOut : int array = Array.zeroCreate 2
     posRef.[0] <- 0
-    let rootId = yamlParseBlock src safeLen posRef 0 nodes textPool meta 0
+    let rootId = yamlParseBlock src safeLen posRef info kOut 0 nodes textPool meta 0
     if rootId < 0 then
         if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
         meta.[2]
