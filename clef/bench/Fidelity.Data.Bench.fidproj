@@ -1,0 +1,20 @@
+[package]
+name = "Fidelity.Data.Bench"
+version = "0.6.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+ClefArena = { path = "../../../clef/src/ClefArena/ClefArena.fidproj" }
+Composer.Platform = { path = "../../../Composer/src/Composer.Platform.fidproj" }
+Fidelity.Data = { path = "../Fidelity.Data.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Bench.clef"
+]

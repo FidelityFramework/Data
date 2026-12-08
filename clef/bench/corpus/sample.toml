@@ -1,0 +1,43 @@
+# Shared TOML benchmark corpus (real .fidproj + workspace + lockfile + all TOML 1.0 value kinds)
+[package]
+name = "Composer.Benchmark"
+version = "0.6.0"
+edition = 2026
+published = true
+score = 99.75
+created = 2026-12-08T10:55:00Z
+local_date = 2026-12-08
+local_time = 10:55:00
+
+[compilation]
+target = "executable"
+word_size = 64
+
+[dependencies]
+"Fidelity.PHG" = { path = "../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
+"Fidelity.PHG.Mlir" = { path = "../../Alex/src/Fidelity.PHG.Mlir.fidproj" }
+"Clef.LSP" = { path = "../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
+"Fidelity.Data" = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj", features = ["toml", "json"] }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Core.clef",
+    "Pipeline.clef",
+    "Tools.clef",
+    "Main.clef"
+]
+
+[[package_lock]]
+name = "Ranvier"
+version = "0.5.0"
+sha256 = "853b54a73c3129f4778d82492c668f51f402a7a0b90c2af1b8e7796185fbfb6d"
+deps = ["Fidelity.Data", "BAREWire"]
+
+[[package_lock]]
+name = "Ranvier.View"
+version = "0.5.0"
+sha256 = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff"
+deps = ["Ranvier", "Ranvier.Dom", "Ranvier.Css"]

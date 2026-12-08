@@ -1,0 +1,170 @@
+module Fidelity.Data.Bench
+open ClefCompiler.Core
+open ClefCompiler.Platform
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Fidelity.Data.Toml
+open Fidelity.Data.Csv
+open Fidelity.Data.Yaml
+open Fidelity.Data.Xml
+
+[<FidelityExtern("kernel32", "QueryPerformanceCounter", Ret = Sint32)>]
+val w_qpc ([<ByRef(WriteOnly); Abi(Sint64)>] outTick: int array) : int
+
+[<FidelityExtern("kernel32", "QueryPerformanceFrequency", Ret = Sint32)>]
+val w_qpf ([<ByRef(WriteOnly); Abi(Sint64)>] outFreq: int array) : int
+
+let printRow (label: string) (iters: int) (bytes: int) (elapsedUs: int) (acc: int) : unit =
+    let usX100 = if iters > 0 then (elapsedUs * 100) / iters else 0
+    let usWhole = usX100 / 100
+    let usFrac = usX100 % 100
+    // MB/s * 10 = (bytes * iters * 10 * 1_000_000) / (elapsedUs * 1024 * 1024)
+    let mbX10 = if elapsedUs > 0 then (((bytes * iters * 10000) / 1024) * 1000) / (elapsedUs * 1024) else 0
+    let mbWhole = mbX10 / 10
+    let mbFrac = mbX10 % 10
+    let fracPad = if usFrac < 10 then String.concat2 "0" (Format.int usFrac) else Format.int usFrac
+    Console.writeln
+        (String.concat2 label
+            (String.concat2 " | "
+                (String.concat2 (Format.int bytes)
+                    (String.concat2 " B | "
+                        (String.concat2 (Format.int usWhole)
+                            (String.concat2 "."
+                                (String.concat2 fracPad
+                                    (String.concat2 " us/op | "
+                                        (String.concat2 (Format.int mbWhole)
+                                            (String.concat2 "."
+                                                (String.concat2 (Format.int mbFrac)
+                                                    (String.concat2 " MB/s | acc=" (Format.int acc)))))))))))))
+
+[<EntryPoint>]
+let main () : int =
+    let dir = "C:/wk/ClefWorkspace/Fidelity.Data/clef/bench/corpus/"
+    let st : int array = Array.zeroCreate 64
+    let tomlBuf = readFileBytes (String.concat2 dir "sample.toml") st
+    let tomlLen = st.[ST_SRC_LEN]
+    let jsonBuf = readFileBytes (String.concat2 dir "sample.json") st
+    let jsonLen = st.[ST_SRC_LEN]
+    let csvBuf  = readFileBytes (String.concat2 dir "sample.csv") st
+    let csvLen  = st.[ST_SRC_LEN]
+    let yamlBuf = readFileBytes (String.concat2 dir "sample.yaml") st
+    let yamlLen = st.[ST_SRC_LEN]
+    let xmlBuf  = readFileBytes (String.concat2 dir "sample.xml") st
+    let xmlLen  = st.[ST_SRC_LEN]
+
+    let freq : int array = Array.zeroCreate 1
+    let t0 : int array = Array.zeroCreate 1
+    let t1 : int array = Array.zeroCreate 1
+    let _ = w_qpf freq
+    let qpf = if freq.[0] > 0 then freq.[0] else 10000000
+
+    let nodes : int array = Array.zeroCreate (4096 * 8)
+    let attrs : int array = Array.zeroCreate (2048 * 4)
+    let textPool : int array = Array.zeroCreate 65536
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 65536
+    let iters = 5000
+
+    Console.writeln "=== Pure-Clef Native Fidelity.Data Benchmark (5000 iters, zero-alloc SoA) ==="
+
+    // 1. TOML parse
+    let mutable acc = 0
+    let mutable i = 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = tomlParseBytes tomlBuf tomlLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + tomlChildCount nodes meta.[4]
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "TOML parse    " iters tomlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 2. TOML roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = tomlParseBytes tomlBuf tomlLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + tomlSerialize nodes textPool meta.[4] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "TOML roundtrip" iters tomlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 3. JSON parse
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = jsonParseBytes jsonBuf jsonLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + jsonCount nodes meta.[4]
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "JSON parse    " iters jsonLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 4. JSON roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = jsonParseBytes jsonBuf jsonLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + jsonSerialize nodes textPool meta.[4] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "JSON roundtrip" iters jsonLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 5. CSV parse
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = csvParseBytes csvBuf csvLen 44 true nodes attrs textPool meta
+        if rc = FD_OK then acc <- acc + csvDataRowCount meta
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "CSV parse     " iters csvLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 6. CSV roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = csvParseBytes csvBuf csvLen 44 true nodes attrs textPool meta
+        if rc = FD_OK then acc <- acc + csvSerialize nodes attrs textPool meta 44 outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "CSV roundtrip " iters csvLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 7. YAML parse
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = yamlParseBytes yamlBuf yamlLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + yamlCount nodes meta.[4]
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "YAML parse    " iters yamlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 8. YAML roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = yamlParseBytes yamlBuf yamlLen nodes textPool meta
+        if rc = FD_OK then acc <- acc + yamlSerialize nodes textPool meta.[4] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "YAML roundtrip" iters yamlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 9. XML parse
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = xmlParseBytes xmlBuf xmlLen nodes attrs textPool meta
+        if rc = FD_OK then acc <- acc + xmlChildCount nodes meta.[5]
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "XML parse     " iters xmlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 10. XML roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = xmlParseBytes xmlBuf xmlLen nodes attrs textPool meta
+        if rc = FD_OK then acc <- acc + xmlSerialize nodes attrs textPool meta.[5] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "XML roundtrip " iters xmlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+    0

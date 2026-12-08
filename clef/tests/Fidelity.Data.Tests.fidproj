@@ -1,0 +1,18 @@
+[package]
+name = "Fidelity.Data.Tests"
+version = "0.6.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.Data = { path = "../Fidelity.Data.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Fidelity.Data.Tests.clef"
+]

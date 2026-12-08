@@ -1,0 +1,180 @@
+module Fidelity.Data.Tests
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Json
+open Fidelity.Data.Toml
+open Fidelity.Data.Csv
+open Fidelity.Data.Yaml
+open Fidelity.Data.Xml
+
+let checkCond (passed: int array) (failed: int array) (cond: bool) (label: string) : unit =
+    if cond then
+        passed.[0] <- passed.[0] + 1
+    else
+        failed.[0] <- failed.[0] + 1
+        Console.ewriteln (String.concat2 "[FAIL] " label)
+
+let runJsonTests (passed: int array) (failed: int array) : unit =
+    let nodes : int array = Array.zeroCreate (2048 * JSON_NODE_STRIDE)
+    let textPool : int array = Array.zeroCreate 32768
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 32768
+    let iVal : int array = Array.zeroCreate 1
+
+    // 1. Exact 64-bit integers (INT64_MAX, INT64_MIN, > 2^53 precision, floats, escapes, nested objects/arrays)
+    let j1 = "{\"max\":9223372036854775807,\"min\":-9223372036854775808,\"big\":9007199254740993,\"pi\":3.1415926535,\"ok\":true,\"no\":false,\"nil\":null,\"esc\":\"a\\nb\\t\\\"c\\\"\\\\d\",\"arr\":[1,2,3],\"u\":\"\\u0041\\uD83D\\uDE00\"}"
+    let b1 = fdStrToBytes j1
+    let rc1 = jsonParseBytes b1 j1.Length nodes textPool meta
+    checkCond passed failed (rc1 = FD_OK) "json: parse valid complex doc"
+    let r1 = meta.[4]
+    checkCond passed failed (jsonCount nodes r1 = 10) "json: root object count = 10"
+    checkCond passed failed (jsonTryAsInt64 nodes textPool (jsonProp nodes textPool r1 "max") iVal = 1 && iVal.[0] = 9223372036854775807) "json: exact INT64_MAX"
+    checkCond passed failed (jsonTryAsInt64 nodes textPool (jsonProp nodes textPool r1 "min") iVal = 1 && iVal.[0] = (-9223372036854775807 - 1)) "json: exact INT64_MIN"
+    checkCond passed failed (jsonTryAsInt64 nodes textPool (jsonProp nodes textPool r1 "big") iVal = 1 && iVal.[0] = 9007199254740993) "json: exact >2^53 int"
+    checkCond passed failed (jsonNumText nodes textPool (jsonProp nodes textPool r1 "pi") = "3.1415926535") "json: raw float literal preserved"
+    checkCond passed failed (jsonTryAsInt64 nodes textPool (jsonProp nodes textPool r1 "pi") iVal = 0) "json: float rejected by tryAsInt64"
+    checkCond passed failed (jsonAsBool nodes (jsonProp nodes textPool r1 "ok") = 1 && jsonAsBool nodes (jsonProp nodes textPool r1 "no") = 0) "json: bools"
+    checkCond passed failed (jsonKind nodes (jsonProp nodes textPool r1 "nil") = JSON_NULL) "json: null"
+    let arrId = jsonProp nodes textPool r1 "arr"
+    checkCond passed failed (jsonCount nodes arrId = 3 && jsonTryAsInt64 nodes textPool (jsonItem nodes arrId 2) iVal = 1 && iVal.[0] = 3) "json: array indexing"
+    let uStr = jsonAsString nodes textPool (jsonProp nodes textPool r1 "u")
+    checkCond passed failed (uStr.Length = 5 && int uStr.[0] = 65 && int uStr.[1] = 240 && int uStr.[2] = 159 && int uStr.[3] = 152 && int uStr.[4] = 128) "json: unicode + surrogate pair UTF-8"
+
+    // 2. Round-trip serialization preserves exact numbers & escapes
+    let sLen = jsonSerialize nodes textPool r1 outBuf
+    let rc1rt = jsonParseBytes outBuf sLen nodes textPool meta
+    checkCond passed failed (rc1rt = FD_OK && jsonCount nodes meta.[4] = 10 && jsonNumText nodes textPool (jsonProp nodes textPool meta.[4] "big") = "9007199254740993") "json: round-trip exactness"
+
+    // 3. Strict RFC 8259 negative rejections
+    let neg1 = "[1,2,]"
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg1) neg1.Length nodes textPool meta <> FD_OK) "json: reject trailing comma"
+    let neg2 = "01"
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg2) neg2.Length nodes textPool meta <> FD_OK) "json: reject leading zero"
+    let neg3 = "\"\\uD800\""
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg3) neg3.Length nodes textPool meta <> FD_OK) "json: reject lone high surrogate"
+    let neg4 = "\"\\uDC00\""
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg4) neg4.Length nodes textPool meta <> FD_OK) "json: reject lone low surrogate"
+    let neg5 = "123 trailing"
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg5) neg5.Length nodes textPool meta <> FD_OK) "json: reject trailing tokens"
+    let neg6 = "{\"a\": 1e}"
+    checkCond passed failed (jsonParseBytes (fdStrToBytes neg6) neg6.Length nodes textPool meta <> FD_OK) "json: reject malformed exponent"
+
+let runTomlTests (passed: int array) (failed: int array) : unit =
+    let nodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+    let textPool : int array = Array.zeroCreate 32768
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 32768
+
+    // 1. Full TOML 1.0 document (tables, inline tables, arrays, ints dec/hex/oct/bin, floats, bools, datetimes, AOT, literal & multiline strings)
+    let mutable t1 = "# header\n[package]\nname = \"Clef\"\nversion = '0.6.0'\n"
+    t1 <- String.concat2 t1 "dec = 1_000_000\nhex = 0xdead_beef\noct = 0o755\nbin = 0b1010_0101\nneg = -42\n"
+    t1 <- String.concat2 t1 "flt = 3.14\nok = true\ndt = 2026-12-08T10:55:00Z\nd = 2026-12-08\nt = 10:55:00\n"
+    t1 <- String.concat2 t1 "ml = \"\"\"\nline1\nline2\"\"\"\na.b.c = 77\n"
+    t1 <- String.concat2 t1 "[deps]\n\"Fidelity.PHG\" = { path = \"../phg\" }\n[[items]]\nid = 1\n[[items]]\nid = 2\n"
+    let tb1 = fdStrToBytes t1
+    let rc1 = tomlParseBytes tb1 t1.Length nodes textPool meta
+    checkCond passed failed (rc1 = FD_OK) "toml: parse full TOML 1.0 doc"
+    let r1 = meta.[4]
+    checkCond passed failed (tomlAsString nodes textPool (tomlTryGetPath nodes textPool r1 "package.name") = "Clef") "toml: basic string"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTryGetPath nodes textPool r1 "package.version") = "0.6.0") "toml: literal string"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.dec") = 1000000) "toml: underscore int"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.hex") = 3735928559) "toml: hex int"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.oct") = 493) "toml: oct int"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.bin") = 165) "toml: bin int"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.neg") = -42) "toml: negative int"
+    checkCond passed failed (tomlAsBool nodes (tomlTryGetPath nodes textPool r1 "package.ok") = 1) "toml: boolean"
+    checkCond passed failed (tomlKind nodes (tomlTryGetPath nodes textPool r1 "package.dt") = TOML_OFFSET_DT) "toml: offset datetime"
+    checkCond passed failed (tomlKind nodes (tomlTryGetPath nodes textPool r1 "package.d") = TOML_LOCAL_DATE) "toml: local date"
+    checkCond passed failed (tomlKind nodes (tomlTryGetPath nodes textPool r1 "package.t") = TOML_LOCAL_TIME) "toml: local time"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTryGetPath nodes textPool r1 "package.ml") = "line1\nline2") "toml: multiline trimmed leading newline"
+    checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.a.b.c") = 77) "toml: dotted key path"
+    let depsId = tomlTryGetPath nodes textPool r1 "deps"
+    let phgDep = tomlTableFindStr nodes textPool depsId "Fidelity.PHG"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool phgDep "path") = "../phg") "toml: quoted dotted key + inline table"
+    let itemsId = tomlTryGetPath nodes textPool r1 "items"
+    checkCond passed failed (tomlKind nodes itemsId = TOML_ARRAY && tomlChildCount nodes itemsId = 2) "toml: array-of-tables [[items]]"
+
+    // 2. Round-trip serialize -> reparse
+    let sLen = tomlSerialize nodes textPool r1 outBuf
+    let rcRt = tomlParseBytes outBuf sLen nodes textPool meta
+    checkCond passed failed (rcRt = FD_OK && tomlAsInt nodes (tomlTryGetPath nodes textPool meta.[4] "package.hex") = 3735928559) "toml: round-trip"
+
+    // 3. Strict TOML 1.0 rejections: duplicate key + extending sealed inline table
+    let dup = "a = 1\na = 2\n"
+    checkCond passed failed (tomlParseBytes (fdStrToBytes dup) dup.Length nodes textPool meta = FD_ERR_DUPLICATE) "toml: reject duplicate key"
+    let sealed = "[dependencies]\nFidelity.PHG = { path = \"a\" }\nFidelity.PHG.Mlir = { path = \"b\" }\n"
+    checkCond passed failed (tomlParseBytes (fdStrToBytes sealed) sealed.Length nodes textPool meta = FD_ERR_SEALED_TABLE) "toml: strict mode rejects extending sealed inline table"
+    // 4. Fidproj mode allows flat dotted dependency aliases!
+    let rcFid = tomlParseFidprojBytes (fdStrToBytes sealed) sealed.Length nodes textPool meta
+    checkCond passed failed (rcFid = FD_OK) "toml: fidproj mode accepts dotted dependency aliases"
+    let fDeps = tomlTryGetPath nodes textPool meta.[4] "dependencies"
+    let fPhg = tomlTableFindStr nodes textPool fDeps "Fidelity.PHG"
+    let fMlir = tomlTableFindStr nodes textPool fDeps "Fidelity.PHG.Mlir"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool fPhg "path") = "a" && tomlAsString nodes textPool (tomlTableFindStr nodes textPool fMlir "path") = "b") "toml: fidproj resolves both Fidelity.PHG and Fidelity.PHG.Mlir"
+
+let runCsvTests (passed: int array) (failed: int array) : unit =
+    let rows : int array = Array.zeroCreate 512
+    let fields : int array = Array.zeroCreate 4096
+    let textPool : int array = Array.zeroCreate 16384
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 16384
+
+    let c1 = "pkg,ver,note\nComposer,0.6,\"self-hosted, \"\"pure\"\"\"\nRanvier,0.5,reactive\n"
+    let rc = csvParseBytes (fdStrToBytes c1) c1.Length 44 true rows fields textPool meta
+    checkCond passed failed (rc = FD_OK && csvDataRowCount meta = 2) "csv: parse with headers & quotes"
+    checkCond passed failed (csvFieldByHeader rows fields textPool meta 0 "note" = "self-hosted, \"pure\"") "csv: unescaped embedded comma and doubled quotes"
+    checkCond passed failed (csvFieldByHeader rows fields textPool meta 1 "pkg" = "Ranvier") "csv: row 1 header lookup"
+    let sLen = csvSerialize rows fields textPool meta 44 outBuf
+    let rcRt = csvParseBytes outBuf sLen 44 true rows fields textPool meta
+    checkCond passed failed (rcRt = FD_OK && csvFieldByHeader rows fields textPool meta 0 "note" = "self-hosted, \"pure\"") "csv: round-trip exact"
+
+let runYamlTests (passed: int array) (failed: int array) : unit =
+    let nodes : int array = Array.zeroCreate (1024 * YAML_NODE_STRIDE)
+    let textPool : int array = Array.zeroCreate 16384
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 16384
+
+    let y1 = "# comment\nworkspace:\n  name: Clef\n  pure: true\npackages:\n  - name: Fidelity.Data\n    kind: library\n  - name: Composer\n    kind: executable\nflow: [a, b, c]\nempty: null\n"
+    let rc = yamlParseBytes (fdStrToBytes y1) y1.Length nodes textPool meta
+    checkCond passed failed (rc = FD_OK) "yaml: parse nested block + flow + null"
+    let r = meta.[4]
+    checkCond passed failed (yamlCount nodes r = 4) "yaml: root mapping has 4 keys"
+    let ws = yamlProp nodes textPool r "workspace"
+    checkCond passed failed (yamlAsString nodes textPool (yamlProp nodes textPool ws "name") = "Clef") "yaml: nested mapping lookup"
+    let pkgs = yamlProp nodes textPool r "packages"
+    checkCond passed failed (yamlCount nodes pkgs = 2) "yaml: sequence of 2 inline maps"
+    let flow = yamlProp nodes textPool r "flow"
+    checkCond passed failed (yamlCount nodes flow = 3) "yaml: flow sequence count = 3"
+    let sLen = yamlSerialize nodes textPool r outBuf
+    let rcRt = yamlParseBytes outBuf sLen nodes textPool meta
+    checkCond passed failed (rcRt = FD_OK && yamlCount nodes meta.[4] = 4) "yaml: round-trip"
+
+let runXmlTests (passed: int array) (failed: int array) : unit =
+    let nodes : int array = Array.zeroCreate (1024 * XML_NODE_STRIDE)
+    let attrs : int array = Array.zeroCreate (1024 * XML_ATTR_STRIDE)
+    let textPool : int array = Array.zeroCreate 16384
+    let meta : int array = Array.zeroCreate 8
+    let outBuf : int array = Array.zeroCreate 16384
+
+    let x1 = "<?xml version=\"1.0\"?><!-- lead --><ws name=\"Clef\"><pkg id=\"1\"/><note>A &amp; &lt;B&gt;<![CDATA[<raw>]]></note></ws>"
+    let rc = xmlParseBytes (fdStrToBytes x1) x1.Length nodes attrs textPool meta
+    checkCond passed failed (rc = FD_OK) "xml: parse prolog + attrs + self-closing + entities + CDATA"
+    let r = meta.[5]
+    checkCond passed failed (xmlAttr nodes attrs textPool r "name" = "Clef") "xml: root attribute"
+    checkCond passed failed (xmlChildCount nodes r = 2) "xml: 2 child elements"
+    let sLen = xmlSerialize nodes attrs textPool r outBuf
+    let rcRt = xmlParseBytes outBuf sLen nodes attrs textPool meta
+    checkCond passed failed (rcRt = FD_OK && xmlAttr nodes attrs textPool meta.[5] "name" = "Clef") "xml: round-trip"
+    let bad = "<a><b></a></b>"
+    checkCond passed failed (xmlParseBytes (fdStrToBytes bad) bad.Length nodes attrs textPool meta = FD_ERR_TAG_MISMATCH) "xml: reject mismatched closing tag"
+
+[<EntryPoint>]
+let main () : int =
+    let passed : int array = Array.zeroCreate 1
+    let failed : int array = Array.zeroCreate 1
+    runJsonTests passed failed
+    runTomlTests passed failed
+    runCsvTests passed failed
+    runYamlTests passed failed
+    runXmlTests passed failed
+    Console.writeln (String.concat2 "Fidelity.Data Pure-Clef Tests: " (String.concat2 (Format.int passed.[0]) (String.concat2 " passed, " (String.concat2 (Format.int failed.[0]) " failed"))))
+    if failed.[0] = 0 then 0 else 1

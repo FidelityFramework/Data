@@ -1,0 +1,418 @@
+module Fidelity.Data.Xml
+open Fidelity.Data.SpanScanner
+
+// =========================================================================
+// Pure-NTU Zero-Allocation XML Parser & Serializer
+// - Elements, attributes, text with entity decoding (`&amp;`, `&lt;`, `&gt;`,
+//   `&quot;`, `&apos;`, `&#N;`, `&#xH;`), `<![CDATA[...]]>`, `<!-- ... -->`,
+//   `<?xml ...?>`, self-closing `<tag/>`, strict closing-tag mismatch check.
+// - Flat SoA arena:
+//     nodes (stride 8):
+//       [+0] kind (XML_ELEMENT..XML_PI)
+//       [+1] nameOff (or textOff for TEXT/CDATA/COMMENT)
+//       [+2] nameLen (or textLen)
+//       [+3] firstAttrId (for ELEMENT, index into attrs stride 4; else -1)
+//       [+4] attrCount
+//       [+5] firstChildId (for ELEMENT; else -1)
+//       [+6] childCount
+//       [+7] nextSibling
+//     attrs (stride 4): [nameOff, nameLen, valOff, valLen]
+//     meta: [0]=nodeCnt, [1]=attrCnt, [2]=textLen, [3]=errCode, [4]=errPos, [5]=rootId
+// =========================================================================
+
+let [<Literal>] XML_ELEMENT = 0
+let [<Literal>] XML_TEXT = 1
+let [<Literal>] XML_CDATA = 2
+let [<Literal>] XML_COMMENT = 3
+let [<Literal>] XML_PI = 4
+
+let [<Literal>] XML_NODE_STRIDE = 8
+let [<Literal>] XML_ATTR_STRIDE = 4
+let [<Literal>] XML_MAX_DEPTH = 64
+
+let xmlReset (meta: int array) : unit =
+    require (meta.Length >= 8)
+    meta.[0] <- 0
+    meta.[1] <- 0
+    meta.[2] <- 0
+    meta.[3] <- FD_OK
+    meta.[4] <- 0
+    meta.[5] <- -1
+
+let xmlAllocNode (nodes: int array) (meta: int array) (kind: int) (nOff: int) (nLen: int) : int =
+    require (meta.Length >= 8)
+    let id = meta.[0]
+    let o = id * XML_NODE_STRIDE
+    if id >= 0 && o + XML_NODE_STRIDE <= nodes.Length then
+        nodes.[o] <- kind
+        nodes.[o + 1] <- nOff
+        nodes.[o + 2] <- nLen
+        nodes.[o + 3] <- -1
+        nodes.[o + 4] <- 0
+        nodes.[o + 5] <- -1
+        nodes.[o + 6] <- 0
+        nodes.[o + 7] <- -1
+        meta.[0] <- id + 1
+        id
+    else
+        meta.[3] <- FD_ERR_OVERFLOW
+        -1
+
+let xmlAppendChild (nodes: int array) (parentId: int) (childId: int) : unit =
+    if parentId >= 0 && childId >= 0 && parentId * XML_NODE_STRIDE + 7 < nodes.Length && childId * XML_NODE_STRIDE + 7 < nodes.Length then
+        nodes.[childId * XML_NODE_STRIDE + 7] <- -1
+        let po = parentId * XML_NODE_STRIDE
+        let first = nodes.[po + 5]
+        if first < 0 then nodes.[po + 5] <- childId
+        else
+            let mutable cur = first
+            let mutable g = 0
+            while cur >= 0 && cur * XML_NODE_STRIDE + 7 < nodes.Length && nodes.[cur * XML_NODE_STRIDE + 7] >= 0 && g < 65536 do
+                cur <- nodes.[cur * XML_NODE_STRIDE + 7]
+                g <- g + 1
+            if cur >= 0 && cur * XML_NODE_STRIDE + 7 < nodes.Length then
+                nodes.[cur * XML_NODE_STRIDE + 7] <- childId
+        nodes.[po + 6] <- nodes.[po + 6] + 1
+
+/// Decode XML entities in `src.[s..e)` into `textPool`, writing `(off, len)` to `spanOut`.
+let xmlDecodeEntities (src: int array) (s: int) (e: int) (textPool: int array) (meta: int array) (spanOut: int array) : bool =
+    require (meta.Length >= 8 && spanOut.Length >= 2)
+    let dstStart = meta.[2]
+    let tpPos : int array = Array.zeroCreate 1
+    tpPos.[0] <- dstStart
+    let mutable p = s
+    let mutable ok = true
+    while ok && p < e do
+        if src.[p] = 38 then
+            let mutable semi = p + 1
+            while semi < e && src.[semi] <> 59 && semi - p < 16 do
+                semi <- semi + 1
+            if semi < e && src.[semi] = 59 then
+                let elen = semi - (p + 1)
+                if fdBytesEqStr src (p + 1) elen "amp" then fdEmitByte textPool tpPos 38
+                elif fdBytesEqStr src (p + 1) elen "lt" then fdEmitByte textPool tpPos 60
+                elif fdBytesEqStr src (p + 1) elen "gt" then fdEmitByte textPool tpPos 62
+                elif fdBytesEqStr src (p + 1) elen "quot" then fdEmitByte textPool tpPos 34
+                elif fdBytesEqStr src (p + 1) elen "apos" then fdEmitByte textPool tpPos 39
+                elif elen >= 2 && src.[p + 1] = 35 then
+                    let mutable cp = 0
+                    if elen >= 3 && (src.[p + 2] = 120 || src.[p + 2] = 88) then
+                        let mutable hi = p + 3
+                        while hi < semi do
+                            cp <- (cp <<< 4) ||| fdHexVal src.[hi]
+                            hi <- hi + 1
+                    else
+                        let mutable di = p + 2
+                        while di < semi do
+                            cp <- cp * 10 + (src.[di] - 48)
+                            di <- di + 1
+                    fdEmitUtf8 textPool tpPos cp
+                else
+                    fdEmitSlice textPool tpPos src p (semi - p + 1)
+                p <- semi + 1
+            else
+                fdEmitByte textPool tpPos 38
+                p <- p + 1
+        else
+            fdEmitByte textPool tpPos src.[p]
+            p <- p + 1
+    meta.[2] <- tpPos.[0]
+    spanOut.[0] <- dstStart
+    spanOut.[1] <- tpPos.[0] - dstStart
+    ok
+
+/// Parse attributes & closing `>` or `/>` of an XML opening tag.
+/// Returns: `0` = error, `1` = normal `>`, `2` = self-closing `/>`. Writes `attrCnt` to `hdrOut.[0]`, updated `p` to `posRef.[0]`.
+let xmlParseOpenAttrs (src: int array) (srcLen: int) (posRef: int array) (attrs: int array) (textPool: int array) (meta: int array) (hdrOut: int array) : int =
+    require (posRef.Length >= 1 && meta.Length >= 8 && hdrOut.Length >= 1 && srcLen >= 0 && srcLen <= src.Length)
+    let mutable p = posRef.[0]
+    let mutable attrCnt = 0
+    let mutable res = 0
+    let mutable ok = true
+    let sp : int array = Array.zeroCreate 2
+    while ok && res = 0 && p < srcLen do
+        p <- fdSkipWs src p srcLen
+        if p >= srcLen then meta.[3] <- FD_ERR_EOF; ok <- false
+        elif src.[p] = 62 then
+            p <- p + 1
+            res <- 1
+        elif src.[p] = 47 && p + 1 < srcLen && src.[p + 1] = 62 then
+            p <- p + 2
+            res <- 2
+        else
+            let aStart = p
+            while p < srcLen && fdIsXmlNameChar src.[p] do p <- p + 1
+            let aLen = p - aStart
+            p <- fdSkipWs src p srcLen
+            if aLen <= 0 || p >= srcLen || src.[p] <> 61 then
+                meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p; ok <- false
+            else
+                p <- fdSkipWs src (p + 1) srcLen
+                if p >= srcLen || (src.[p] <> 34 && src.[p] <> 39) then
+                    meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p; ok <- false
+                else
+                    let q = src.[p]
+                    p <- p + 1
+                    let vStart = p
+                    while p < srcLen && src.[p] <> q do p <- p + 1
+                    if p >= srcLen then
+                        meta.[3] <- FD_ERR_EOF; ok <- false
+                    else
+                        let aOff = meta.[2]
+                        if aOff + aLen > textPool.Length then meta.[3] <- FD_ERR_OVERFLOW; ok <- false
+                        else
+                            Array.blit src aStart textPool aOff aLen
+                            meta.[2] <- aOff + aLen
+                            let _ = xmlDecodeEntities src vStart p textPool meta sp
+                            p <- p + 1
+                            let ai = meta.[1]
+                            if ai * XML_ATTR_STRIDE + 3 < attrs.Length then
+                                attrs.[ai * XML_ATTR_STRIDE] <- aOff
+                                attrs.[ai * XML_ATTR_STRIDE + 1] <- aLen
+                                attrs.[ai * XML_ATTR_STRIDE + 2] <- sp.[0]
+                                attrs.[ai * XML_ATTR_STRIDE + 3] <- sp.[1]
+                                meta.[1] <- ai + 1
+                                attrCnt <- attrCnt + 1
+                            else
+                                meta.[3] <- FD_ERR_OVERFLOW; ok <- false
+    posRef.[0] <- p
+    hdrOut.[0] <- attrCnt
+    if ok then res else 0
+
+/// Handle XML closing tag (`</name>`), comment (`<!--`), CDATA (`<![CDATA[`), or PI (`<?`) at `posRef.[0]`.
+/// Returns: `1` = closing tag matched, `2` = special node consumed, `0` = child element `<tag`, `-1` = error.
+let xmlParseTagOrSpecial (src: int array) (srcLen: int) (posRef: int array) (nodes: int array) (textPool: int array) (meta: int array) (elemId: int) (nOff: int) (nameLen: int) : int =
+    require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
+    let mutable p = posRef.[0]
+    if p + 1 < srcLen && src.[p + 1] = 47 then
+        p <- p + 2
+        let cStart = p
+        while p < srcLen && fdIsXmlNameChar src.[p] do p <- p + 1
+        let cLen = p - cStart
+        p <- fdSkipWs src p srcLen
+        if p >= srcLen || src.[p] <> 62 then
+            meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p; -1
+        elif not (fdBytesEq textPool nOff nameLen src cStart cLen) then
+            meta.[3] <- FD_ERR_TAG_MISMATCH; meta.[4] <- cStart; -1
+        else
+            posRef.[0] <- p + 1
+            1
+    elif fdStartsWithStr src p srcLen "<!--" then
+        let cS = p + 4
+        let mutable cp = cS
+        while cp + 2 < srcLen && not (src.[cp] = 45 && src.[cp + 1] = 45 && src.[cp + 2] = 62) do cp <- cp + 1
+        if cp + 2 >= srcLen then meta.[3] <- FD_ERR_EOF; -1
+        else
+            let clen = cp - cS
+            let dst = meta.[2]
+            if dst + clen <= textPool.Length then
+                if clen > 0 then Array.blit src cS textPool dst clen
+                meta.[2] <- dst + clen
+                let cid = xmlAllocNode nodes meta XML_COMMENT dst clen
+                if cid >= 0 then xmlAppendChild nodes elemId cid
+            posRef.[0] <- cp + 3
+            2
+    elif fdStartsWithStr src p srcLen "<![CDATA[" then
+        let cS = p + 9
+        let mutable cp = cS
+        while cp + 2 < srcLen && not (src.[cp] = 93 && src.[cp + 1] = 93 && src.[cp + 2] = 62) do cp <- cp + 1
+        if cp + 2 >= srcLen then meta.[3] <- FD_ERR_EOF; -1
+        else
+            let clen = cp - cS
+            let dst = meta.[2]
+            if dst + clen <= textPool.Length then
+                if clen > 0 then Array.blit src cS textPool dst clen
+                meta.[2] <- dst + clen
+                let cid = xmlAllocNode nodes meta XML_CDATA dst clen
+                if cid >= 0 then xmlAppendChild nodes elemId cid
+            posRef.[0] <- cp + 3
+            2
+    elif p + 1 < srcLen && src.[p + 1] = 63 then
+        let mutable cp = p + 2
+        while cp + 1 < srcLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do cp <- cp + 1
+        if cp + 1 >= srcLen then meta.[3] <- FD_ERR_EOF; -1
+        else
+            posRef.[0] <- cp + 2
+            2
+    else
+        0
+
+let rec xmlParseElement (src: int array) (srcLen: int) (posRef: int array) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+    require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= XML_MAX_DEPTH)
+    decreases (XML_MAX_DEPTH - depth)
+    if depth >= XML_MAX_DEPTH then
+        meta.[3] <- FD_ERR_DEPTH
+        -1
+    else
+        let p0 = posRef.[0]
+        if p0 >= srcLen || src.[p0] <> 60 then
+            meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p0; -1
+        else
+            let mutable p = p0 + 1
+            let nameStart = p
+            while p < srcLen && fdIsXmlNameChar src.[p] do p <- p + 1
+            let nameLen = p - nameStart
+            let nOff = meta.[2]
+            if nameLen <= 0 then
+                meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p; -1
+            elif nOff + nameLen > textPool.Length then
+                meta.[3] <- FD_ERR_OVERFLOW; -1
+            else
+                Array.blit src nameStart textPool nOff nameLen
+                meta.[2] <- nOff + nameLen
+                let elemId = xmlAllocNode nodes meta XML_ELEMENT nOff nameLen
+                if elemId < 0 then -1
+                else
+                    let firstAttr = meta.[1]
+                    let hdrOut : int array = Array.zeroCreate 1
+                    posRef.[0] <- p
+                    let hdrRes = xmlParseOpenAttrs src srcLen posRef attrs textPool meta hdrOut
+                    p <- posRef.[0]
+                    if hdrRes = 0 then -1
+                    else
+                        if hdrOut.[0] > 0 then
+                            nodes.[elemId * XML_NODE_STRIDE + 3] <- firstAttr
+                            nodes.[elemId * XML_NODE_STRIDE + 4] <- hdrOut.[0]
+                        if hdrRes = 2 then elemId
+                        else
+                            let sp : int array = Array.zeroCreate 2
+                            let mutable ok = true
+                            let mutable bodyDone = false
+                            while ok && not bodyDone && p < srcLen do
+                                if src.[p] = 60 then
+                                    posRef.[0] <- p
+                                    let kind = xmlParseTagOrSpecial src srcLen posRef nodes textPool meta elemId nOff nameLen
+                                    if kind < 0 then ok <- false
+                                    elif kind = 1 then p <- posRef.[0]; bodyDone <- true
+                                    elif kind = 2 then p <- posRef.[0]
+                                    else
+                                        let childId = xmlParseElement src srcLen posRef nodes attrs textPool meta (depth + 1)
+                                        if childId < 0 then ok <- false
+                                        else
+                                            xmlAppendChild nodes elemId childId
+                                            p <- posRef.[0]
+                                else
+                                    let tStart = p
+                                    while p < srcLen && src.[p] <> 60 do p <- p + 1
+                                    let _ = xmlDecodeEntities src tStart p textPool meta sp
+                                    let tid = xmlAllocNode nodes meta XML_TEXT sp.[0] sp.[1]
+                                    if tid >= 0 then xmlAppendChild nodes elemId tid
+                            if ok && bodyDone then
+                                posRef.[0] <- p
+                                elemId
+                            else
+                                if meta.[3] = FD_OK then meta.[3] <- FD_ERR_EOF
+                                -1
+
+let xmlParseBytes (src: int array) (srcLen: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) : int =
+    require (meta.Length >= 8)
+    let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
+    xmlReset meta
+    let mutable p = 0
+    // Skip prolog whitespace, `<?xml ...?>`, and leading comments
+    let mutable prolog = true
+    while prolog && p < safeLen do
+        p <- fdSkipWs src p safeLen
+        if fdStartsWithStr src p safeLen "<?" then
+            let mutable cp = p + 2
+            while cp + 1 < safeLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do cp <- cp + 1
+            p <- if cp + 1 < safeLen then cp + 2 else safeLen
+        elif fdStartsWithStr src p safeLen "<!--" then
+            let mutable cp = p + 4
+            while cp + 2 < safeLen && not (src.[cp] = 45 && src.[cp + 1] = 45 && src.[cp + 2] = 62) do cp <- cp + 1
+            p <- if cp + 2 < safeLen then cp + 3 else safeLen
+        else
+            prolog <- false
+    let posRef : int array = Array.zeroCreate 1
+    posRef.[0] <- p
+    let rootId = xmlParseElement src safeLen posRef nodes attrs textPool meta 0
+    if rootId < 0 then
+        if meta.[3] = FD_OK then meta.[3] <- FD_ERR_SYNTAX
+        meta.[3]
+    else
+        meta.[5] <- rootId
+        FD_OK
+
+let xmlChildCount (nodes: int array) (elemId: int) : int =
+    if elemId >= 0 && elemId * XML_NODE_STRIDE + 6 < nodes.Length && nodes.[elemId * XML_NODE_STRIDE] = XML_ELEMENT then
+        nodes.[elemId * XML_NODE_STRIDE + 6]
+    else 0
+
+let xmlAttr (nodes: int array) (attrs: int array) (textPool: int array) (elemId: int) (attrName: string) : string =
+    if elemId < 0 || elemId * XML_NODE_STRIDE + 4 >= nodes.Length || nodes.[elemId * XML_NODE_STRIDE] <> XML_ELEMENT then ""
+    else
+        let aStart = nodes.[elemId * XML_NODE_STRIDE + 3]
+        let aCnt = nodes.[elemId * XML_NODE_STRIDE + 4]
+        let mutable found = ""
+        let mutable i = 0
+        while i < aCnt && found.Length = 0 do
+            let ao = (aStart + i) * XML_ATTR_STRIDE
+            if ao + 3 < attrs.Length && fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] attrName then
+                found <- fdSliceToStr textPool attrs.[ao + 2] attrs.[ao + 3]
+            i <- i + 1
+        found
+
+let xmlEmitEscaped (out: int array) (pos: int array) (textPool: int array) (off: int) (len: int) (inAttr: bool) : unit =
+    require (pos.Length >= 1)
+    if off >= 0 && len > 0 && off + len <= textPool.Length then
+        let mutable i = 0
+        while i < len do
+            let b = textPool.[off + i]
+            if b = 38 then fdEmitStr out pos "&amp;"
+            elif b = 60 then fdEmitStr out pos "&lt;"
+            elif b = 62 then fdEmitStr out pos "&gt;"
+            elif inAttr && b = 34 then fdEmitStr out pos "&quot;"
+            else fdEmitByte out pos b
+            i <- i + 1
+
+let rec xmlSerializeNode (nodes: int array) (attrs: int array) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
+    require (pos.Length >= 1 && depth >= 0 && depth <= XML_MAX_DEPTH)
+    decreases (XML_MAX_DEPTH - depth)
+    if id >= 0 && depth < XML_MAX_DEPTH && id * XML_NODE_STRIDE + 7 < nodes.Length then
+        let o = id * XML_NODE_STRIDE
+        let k = nodes.[o]
+        if k = XML_TEXT then
+            xmlEmitEscaped out pos textPool nodes.[o + 1] nodes.[o + 2] false
+        elif k = XML_CDATA then
+            fdEmitStr out pos "<![CDATA["
+            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitStr out pos "]]>"
+        elif k = XML_COMMENT then
+            fdEmitStr out pos "<!--"
+            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitStr out pos "-->"
+        elif k = XML_ELEMENT then
+            fdEmitByte out pos 60
+            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            let aStart = nodes.[o + 3]
+            let aCnt = nodes.[o + 4]
+            let mutable ai = 0
+            while ai < aCnt do
+                let ao = (aStart + ai) * XML_ATTR_STRIDE
+                if ao + 3 < attrs.Length then
+                    fdEmitByte out pos 32
+                    fdEmitSlice out pos textPool attrs.[ao] attrs.[ao + 1]
+                    fdEmitStr out pos "=\""
+                    xmlEmitEscaped out pos textPool attrs.[ao + 2] attrs.[ao + 3] true
+                    fdEmitByte out pos 34
+                ai <- ai + 1
+            let firstCh = nodes.[o + 5]
+            if firstCh < 0 then
+                fdEmitStr out pos "/>"
+            else
+                fdEmitByte out pos 62
+                let mutable cur = firstCh
+                let mutable g = 0
+                while cur >= 0 && g < 65536 do
+                    xmlSerializeNode nodes attrs textPool cur out pos (depth + 1)
+                    cur <- if cur * XML_NODE_STRIDE + 7 < nodes.Length then nodes.[cur * XML_NODE_STRIDE + 7] else -1
+                    g <- g + 1
+                fdEmitStr out pos "</"
+                fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+                fdEmitByte out pos 62
+
+let xmlSerialize (nodes: int array) (attrs: int array) (textPool: int array) (rootId: int) (out: int array) : int =
+    let pos : int array = Array.zeroCreate 1
+    pos.[0] <- 0
+    xmlSerializeNode nodes attrs textPool rootId out pos 0
+    pos.[0]

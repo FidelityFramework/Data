@@ -49,3 +49,10 @@ Thumbs.db
 *~
 *.swp
 *.swo
+
+# Clef build & cache outputs
+build/
+**/build/
+.clef/
+**/.clef/
+*.exe
