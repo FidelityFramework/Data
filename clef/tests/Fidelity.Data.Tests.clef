@@ -5,6 +5,7 @@ open Fidelity.Data.Toml
 open Fidelity.Data.Csv
 open Fidelity.Data.Yaml
 open Fidelity.Data.Xml
+open Fidelity.Data.Markdown
 
 let checkCond (passed: int array) (failed: int array) (cond: bool) (label: string) : unit =
     if cond then
@@ -167,6 +168,194 @@ let runXmlTests (passed: int array) (failed: int array) : unit =
     let bad = "<a><b></a></b>"
     checkCond passed failed (xmlParseBytes (fdStrToBytes bad) bad.Length nodes attrs textPool meta = FD_ERR_TAG_MISMATCH) "xml: reject mismatched closing tag"
 
+let strContains (haystack: string) (needle: string) : bool =
+    let hn = haystack.Length
+    let nn = needle.Length
+    if nn = 0 then true
+    elif nn > hn then false
+    else
+        let mutable i = 0
+        let mutable found = false
+        while i <= hn - nn && not found do
+            let mutable j = 0
+            let mutable eq = true
+            while j < nn && eq do
+                if haystack.[i + j] <> needle.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let runMarkdownTests (passed: int array) (failed: int array) : unit =
+    let nodes : int array = Array.zeroCreate (2048 * MD_NODE_STRIDE)
+    let attrs : int array = Array.zeroCreate (1024 * MD_ATTR_STRIDE)
+    let textPool : int array = Array.zeroCreate 65536
+    let edges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
+    let meta : int array = Array.zeroCreate 12
+    let outBuf : int array = Array.zeroCreate 65536
+
+    // 1. YAML frontmatter (composed into Fidelity.Data.Yaml!) + ATX/Setext headings + attrs + code + math
+    let md1 = "---\ntitle: Clef Docs\nversion: 1\n---\n\n# Welcome ### {#intro .hero}\n\nSetext Title\n============\n\n```clef\nlet x = 1 + 2\n```\n\n    indented()\n\n$$\nE = mc^2\n$$\n"
+    let rc1 = mdParseBytes (fdStrToBytes md1) md1.Length nodes attrs textPool edges meta
+    checkCond passed failed (rc1 = FD_OK) "md: parse frontmatter + headings + code + math"
+    let r1 = meta.[5]
+    checkCond passed failed (mdChildCount nodes r1 = 6) "md: doc1 has 6 top-level blocks"
+    let fm1 = mdChild nodes r1 0
+    checkCond passed failed (mdKind nodes fm1 = MD_FRONTMATTER && mdAux nodes textPool fm1 = "yaml") "md: yaml frontmatter detected"
+    // Compose extracted YAML frontmatter directly into Fidelity.Data.Yaml!
+    let yNodes : int array = Array.zeroCreate (128 * YAML_NODE_STRIDE)
+    let yPool : int array = Array.zeroCreate 4096
+    let yMeta : int array = Array.zeroCreate 8
+    let fmText = mdText nodes textPool fm1
+    let yRc = yamlParseBytes (fdStrToBytes fmText) fmText.Length yNodes yPool yMeta
+    checkCond passed failed (yRc = FD_OK && yamlAsString yNodes yPool (yamlProp yNodes yPool yMeta.[4] "title") = "Clef Docs") "md: frontmatter composes cleanly with Fidelity.Data.Yaml"
+    let h1 = mdChild nodes r1 1
+    checkCond passed failed (mdKind nodes h1 = MD_HEADING && mdData0 nodes h1 = 1 && mdAttr nodes attrs textPool h1 "id" = "intro" && mdAttr nodes attrs textPool h1 "class" = "hero") "md: ATX heading level 1 + {#intro .hero}"
+    checkCond passed failed (mdText nodes textPool (mdChild nodes h1 0) = "Welcome") "md: ATX closing ### stripped"
+    let h2 = mdChild nodes r1 2
+    checkCond passed failed (mdKind nodes h2 = MD_HEADING && mdData0 nodes h2 = 1 && mdAux nodes textPool h2 = "setext-title") "md: Setext heading + auto-slug"
+    let cb1 = mdChild nodes r1 3
+    checkCond passed failed (mdKind nodes cb1 = MD_CODE_BLOCK && mdAux nodes textPool cb1 = "clef" && mdText nodes textPool cb1 = "let x = 1 + 2\n") "md: fenced code block info + body"
+    let cb2 = mdChild nodes r1 4
+    checkCond passed failed (mdKind nodes cb2 = MD_CODE_BLOCK && mdText nodes textPool cb2 = "indented()\n") "md: indented code block"
+    let mb1 = mdChild nodes r1 5
+    checkCond passed failed (mdKind nodes mb1 = MD_MATH_BLOCK && mdText nodes textPool mb1 = "E = mc^2\n") "md: display math block"
+
+    // 2. TOML frontmatter (`+++`) composed directly into Fidelity.Data.Toml!
+    let mdToml = "+++\nname = \"Hypergraph\"\n+++\n\n---\n"
+    let rcT = mdParseBytes (fdStrToBytes mdToml) mdToml.Length nodes attrs textPool edges meta
+    checkCond passed failed (rcT = FD_OK && mdChildCount nodes meta.[5] = 2) "md: TOML frontmatter + thematic break"
+    let fmT = mdChild nodes meta.[5] 0
+    checkCond passed failed (mdKind nodes fmT = MD_FRONTMATTER && mdAux nodes textPool fmT = "toml") "md: toml frontmatter tag"
+    let tNodes : int array = Array.zeroCreate (128 * TOML_NODE_STRIDE)
+    let tPool : int array = Array.zeroCreate 4096
+    let tMeta : int array = Array.zeroCreate 8
+    let tStr = mdText nodes textPool fmT
+    checkCond passed failed (tomlParseBytes (fdStrToBytes tStr) tStr.Length tNodes tPool tMeta = FD_OK && tomlAsString tNodes tPool (tomlTryGetPath tNodes tPool tMeta.[4] "name") = "Hypergraph") "md: TOML frontmatter composes with Fidelity.Data.Toml"
+    checkCond passed failed (mdKind nodes (mdChild nodes meta.[5] 1) = MD_THEMATIC_BREAK) "md: thematic break"
+
+    // 3. GitHub Alerts (all 5) + Nested Blockquotes + Lists + Ordered start + Task lists
+    let md2 = "> [!NOTE]\n> Keep **pure**.\n\n> [!WARNING]\n> Watch out.\n\n> Outer\n> > Nested\n\n- [ ] Todo item\n- [x] Done item\n  - Nested child\n\n3. Third\n4. Fourth\n"
+    let rc2 = mdParseBytes (fdStrToBytes md2) md2.Length nodes attrs textPool edges meta
+    checkCond passed failed (rc2 = FD_OK && mdChildCount nodes meta.[5] = 5) "md: alerts + blockquotes + task/ordered lists"
+    let r2 = meta.[5]
+    checkCond passed failed (mdKind nodes (mdChild nodes r2 0) = MD_ALERT && mdData0 nodes (mdChild nodes r2 0) = MD_ALERT_NOTE) "md: GitHub [!NOTE] alert"
+    checkCond passed failed (mdKind nodes (mdChild nodes r2 1) = MD_ALERT && mdData0 nodes (mdChild nodes r2 1) = MD_ALERT_WARNING) "md: GitHub [!WARNING] alert"
+    let bq2 = mdChild nodes r2 2
+    checkCond passed failed (mdKind nodes bq2 = MD_BLOCKQUOTE && mdChildCount nodes bq2 = 2 && mdKind nodes (mdChild nodes bq2 1) = MD_BLOCKQUOTE) "md: nested blockquote"
+    let ul2 = mdChild nodes r2 3
+    checkCond passed failed (mdKind nodes ul2 = MD_LIST && mdData0 nodes ul2 = 0 && mdChildCount nodes ul2 = 2) "md: unordered task list"
+    checkCond passed failed (mdData0 nodes (mdChild nodes ul2 0) = MD_TASK_UNCHECKED && mdData0 nodes (mdChild nodes ul2 1) = MD_TASK_CHECKED) "md: task list unchecked/checked states"
+    checkCond passed failed (mdChildCount nodes (mdChild nodes ul2 1) = 2 && mdKind nodes (mdChild nodes (mdChild nodes ul2 1) 1) = MD_LIST) "md: nested child list inside list item"
+    let ol2 = mdChild nodes r2 4
+    checkCond passed failed (mdKind nodes ol2 = MD_LIST && mdData0 nodes ol2 = 1 && mdData1 nodes ol2 = 3 && mdChildCount nodes ol2 = 2) "md: ordered list custom start=3"
+
+    // 4. GFM Pipe Tables (alignments + escaped pipe + inline formatting)
+    let mdTbl = "| Left | Center | Right |\n| :--- | :---: | ---: |\n| *a* | ``b \\| c`` | ~~d~~ |\n"
+    let rcTbl = mdParseBytes (fdStrToBytes mdTbl) mdTbl.Length nodes attrs textPool edges meta
+    checkCond passed failed (rcTbl = FD_OK && mdChildCount nodes meta.[5] = 1) "md: parse GFM pipe table"
+    let tbl = mdChild nodes meta.[5] 0
+    checkCond passed failed (mdKind nodes tbl = MD_TABLE && mdData1 nodes tbl = 3 && mdChildCount nodes tbl = 2) "md: table 3 cols, head + 1 row"
+    let thRow = mdChild nodes tbl 0
+    checkCond passed failed (mdKind nodes thRow = MD_TABLE_HEAD && mdData0 nodes (mdChild nodes thRow 0) = MD_ALIGN_LEFT && mdData0 nodes (mdChild nodes thRow 1) = MD_ALIGN_CENTER && mdData0 nodes (mdChild nodes thRow 2) = MD_ALIGN_RIGHT) "md: table column alignments"
+    let tdRow = mdChild nodes tbl 1
+    checkCond passed failed (mdKind nodes (mdChild nodes (mdChild nodes tdRow 0) 0) = MD_EMPHASIS && mdKind nodes (mdChild nodes (mdChild nodes tdRow 2) 0) = MD_STRIKETHROUGH) "md: inline formatting inside table cells"
+    let tblHtmlLen = mdRenderHtml nodes attrs textPool edges meta meta.[5] outBuf
+    let tblHtml = fdSliceToStr outBuf 0 tblHtmlLen
+    checkCond passed failed (strContains tblHtml "<th align=\"left\">Left</th>" && strContains tblHtml "<td align=\"center\">" && strContains tblHtml "<del>d</del>") "md: table HTML5 rendering"
+
+    // 5. GFM Inlines (escapes, entities, code spans, emphasis/strong/triple, intraword _, strike, autolinks, math, breaks)
+    let mdInl = "Esc \\*ok\\* &amp; &#65; ``a ` b`` *em* **strong** ***both*** **b *i* b** *i **b** i* foo_bar_baz ~~del~~ $x^2$ <https://clef.dev> Visit https://example.com/path. line1\\\nline2  \nline3\n"
+    let rcInl = mdParseBytes (fdStrToBytes mdInl) mdInl.Length nodes attrs textPool edges meta
+    checkCond passed failed (rcInl = FD_OK) "md: parse rich GFM inlines"
+    let inlHtmlLen = mdRenderHtml nodes attrs textPool edges meta meta.[5] outBuf
+    let inlHtml = fdSliceToStr outBuf 0 inlHtmlLen
+    checkCond passed failed (strContains inlHtml "Esc *ok* &amp; A <code>a ` b</code>") "md: escapes + entities + double-backtick code span"
+    checkCond passed failed (strContains inlHtml "<em>em</em> <strong>strong</strong> <strong><em>both</em></strong>") "md: emphasis, strong, and triple ***both***"
+    checkCond passed failed (strContains inlHtml "<strong>b <em>i</em> b</strong> <em>i <strong>b</strong> i</em>") "md: nested emphasis/strong combinations"
+    checkCond passed failed (strContains inlHtml "foo_bar_baz" && not (strContains inlHtml "foo<em>bar</em>baz")) "md: intraword underscores preserved (GFM §6.2)"
+    checkCond passed failed (strContains inlHtml "<del>del</del> <span class=\"math math-inline\">x^2</span>") "md: strikethrough + inline math"
+    checkCond passed failed (strContains inlHtml "<a href=\"https://clef.dev\">https://clef.dev</a>" && strContains inlHtml "<a href=\"https://example.com/path\">https://example.com/path</a>.") "md: angle & bare URL autolinks with trailing punct strip"
+    checkCond passed failed (strContains inlHtml "line1<br />\nline2<br />\nline3") "md: backslash & two-space hard line breaks"
+
+    // 6. Generic Directives (nested :::: / :::, leaf ::, inline :, attributes) + Hypergraph Cross-Reference Edges!
+    let mdHyp = "# Architecture {#arch-top}\n\n::::outer{#sec1 .wrapper}\n:::callout[Heads *Up*]{#warn1 .highlight level=\"high\" open}\nSee [the spec][SPEC], [collapsed][], [top](#arch-top), [box](#warn1), :badge[Beta]{.pill color=\"blue\"}, and note[^fn1].\n:::\n::youtube[Clef Demo]{#vid1 v=\"xyz123\"}\n::::\n\n[spec]: https://clef.dev/spec \"Clef Spec\"\n[collapsed]: https://clef.dev/collapsed\n[^fn1]: Footnote body here.\n"
+    let rcH = mdParseBytes (fdStrToBytes mdHyp) mdHyp.Length nodes attrs textPool edges meta
+    checkCond passed failed (rcH = FD_OK) "md: parse directives + hypergraph cross-references"
+    let rH = meta.[5]
+    let outerDir = mdChild nodes rH 1
+    checkCond passed failed (mdKind nodes outerDir = MD_DIRECTIVE_CONTAINER && mdAux nodes textPool outerDir = "outer" && mdAttr nodes attrs textPool outerDir "id" = "sec1") "md: outer :::: container directive"
+    let innerDir = mdChild nodes outerDir 0
+    checkCond passed failed (mdKind nodes innerDir = MD_DIRECTIVE_CONTAINER && mdAux nodes textPool innerDir = "callout" && mdAttr nodes attrs textPool innerDir "level" = "high" && mdAttr nodes attrs textPool innerDir "open" = "true") "md: nested ::: callout directive + attrs + boolean flag"
+    let leafDir = mdChild nodes outerDir 1
+    checkCond passed failed (mdKind nodes leafDir = MD_DIRECTIVE_LEAF && mdAux nodes textPool leafDir = "youtube" && mdAttr nodes attrs textPool leafDir "v" = "xyz123") "md: leaf ::youtube directive + attrs"
+    // Verify Hypergraph Cross-Reference Edges (5 edges: SPEC, collapsed, #arch-top, #warn1, ^fn1)
+    checkCond passed failed (mdEdgeCount meta = 5) "md: hypergraph resolved all 5 cross-reference edges"
+    let innerPara = mdChild nodes innerDir 1
+    // Find inline nodes inside innerPara and verify each hyperedge target!
+    let mutable foundSpecEdge = false
+    let mutable foundCollapsedEdge = false
+    let mutable foundHeadAnchor = false
+    let mutable foundDirAnchor = false
+    let mutable foundFnEdge = false
+    let mutable foundInlineDir = false
+    let pCnt = mdChildCount nodes innerPara
+    let mutable ci = 0
+    while ci < pCnt do
+        let ch = mdChild nodes innerPara ci
+        let ck = mdKind nodes ch
+        if ck = MD_LINK_REF then
+            let dst = mdFindEdgeTarget edges meta ch MD_EDGE_LINK_REF
+            if dst >= 0 && mdKind nodes dst = MD_LINK_DEF then
+                if mdAux nodes textPool dst = "https://clef.dev/spec" then foundSpecEdge <- true
+                elif mdAux nodes textPool dst = "https://clef.dev/collapsed" then foundCollapsedEdge <- true
+        elif ck = MD_LINK then
+            let hDst = mdFindEdgeTarget edges meta ch MD_EDGE_HEADING_ANCHOR
+            if hDst >= 0 && mdKind nodes hDst = MD_HEADING then foundHeadAnchor <- true
+            let dDst = mdFindEdgeTarget edges meta ch MD_EDGE_DIRECTIVE_ANCHOR
+            if dDst = innerDir then foundDirAnchor <- true
+        elif ck = MD_FOOTNOTE_REF then
+            let fDst = mdFindEdgeTarget edges meta ch MD_EDGE_FOOTNOTE_REF
+            if fDst >= 0 && mdKind nodes fDst = MD_FOOTNOTE_DEF then foundFnEdge <- true
+        elif ck = MD_DIRECTIVE_INLINE then
+            if mdAux nodes textPool ch = "badge" && mdAttr nodes attrs textPool ch "color" = "blue" then
+                foundInlineDir <- true
+        ci <- ci + 1
+    checkCond passed failed foundSpecEdge "md: hyperedge MD_EDGE_LINK_REF (case-insensitive [SPEC] -> [spec])"
+    checkCond passed failed foundCollapsedEdge "md: hyperedge MD_EDGE_LINK_REF (collapsed [collapsed][])"
+    checkCond passed failed foundHeadAnchor "md: hyperedge MD_EDGE_HEADING_ANCHOR (#arch-top -> MD_HEADING)"
+    checkCond passed failed foundDirAnchor "md: hyperedge MD_EDGE_DIRECTIVE_ANCHOR (#warn1 -> MD_DIRECTIVE_CONTAINER)"
+    checkCond passed failed foundFnEdge "md: hyperedge MD_EDGE_FOOTNOTE_REF ([^fn1] -> MD_FOOTNOTE_DEF)"
+    checkCond passed failed foundInlineDir "md: inline :badge[Beta]{.pill color=\"blue\"} directive"
+
+    // 7. HTML5 rendering resolves hyperedges & directives
+    let hypHtmlLen = mdRenderHtml nodes attrs textPool edges meta rH outBuf
+    let hypHtml = fdSliceToStr outBuf 0 hypHtmlLen
+    checkCond passed failed (strContains hypHtml "<h1 id=\"arch-top\">Architecture</h1>") "md: HTML heading custom id"
+    checkCond passed failed (strContains hypHtml "<div class=\"directive directive-callout highlight\" id=\"warn1\" data-level=\"high\" data-open=\"true\">") "md: HTML directive class/id/data-*"
+    checkCond passed failed (strContains hypHtml "<a href=\"https://clef.dev/spec\" title=\"Clef Spec\">the spec</a>") "md: HTML resolved reference link + title"
+    checkCond passed failed (strContains hypHtml "<span class=\"directive directive-badge pill\" data-color=\"blue\">Beta</span>") "md: HTML inline directive"
+    checkCond passed failed (strContains hypHtml "<sup class=\"footnote-ref\"><a href=\"#fn-fn1\">fn1</a></sup>" && strContains hypHtml "<div class=\"footnote\" id=\"fn-fn1\">") "md: HTML footnote ref + def"
+
+    // 8. Canonical Markdown Round-Trip (mdSerializeMarkdown -> mdParseBytes)
+    let serLen = mdSerializeMarkdown nodes attrs textPool rH outBuf
+    checkCond passed failed (serLen > 0) "md: canonical Markdown serialization non-empty"
+    let rtNodes : int array = Array.zeroCreate (2048 * MD_NODE_STRIDE)
+    let rtAttrs : int array = Array.zeroCreate (1024 * MD_ATTR_STRIDE)
+    let rtPool : int array = Array.zeroCreate 65536
+    let rtEdges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
+    let rtMeta : int array = Array.zeroCreate 12
+    let rcRt = mdParseBytes outBuf serLen rtNodes rtAttrs rtPool rtEdges rtMeta
+    checkCond passed failed (rcRt = FD_OK && mdEdgeCount rtMeta = 5 && mdChildCount rtNodes rtMeta.[5] = mdChildCount nodes rH) "md: canonical round-trip preserves structure & all 5 hypergraph edges"
+
+    // 9. Fail-closed arena overflow & depth limits
+    let tinyNodes : int array = Array.zeroCreate (2 * MD_NODE_STRIDE)
+    let rcOvf = mdParseBytes (fdStrToBytes mdHyp) mdHyp.Length tinyNodes attrs textPool edges meta
+    checkCond passed failed (rcOvf = FD_ERR_OVERFLOW) "md: fail-closed FD_ERR_OVERFLOW on undersized arena"
+    let deepBq = "> > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > too deep\n"
+    let rcDep = mdParseBytes (fdStrToBytes deepBq) deepBq.Length nodes attrs textPool edges meta
+    checkCond passed failed (rcDep = FD_ERR_DEPTH) "md: fail-closed FD_ERR_DEPTH on excessive blockquote nesting"
+
 [<EntryPoint>]
 let main () : int =
     let passed : int array = Array.zeroCreate 1
@@ -176,5 +365,6 @@ let main () : int =
     runCsvTests passed failed
     runYamlTests passed failed
     runXmlTests passed failed
+    runMarkdownTests passed failed
     Console.writeln (String.concat2 "Fidelity.Data Pure-Clef Tests: " (String.concat2 (Format.int passed.[0]) (String.concat2 " passed, " (String.concat2 (Format.int failed.[0]) " failed"))))
     if failed.[0] = 0 then 0 else 1

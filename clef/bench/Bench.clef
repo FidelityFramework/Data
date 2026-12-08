@@ -7,6 +7,7 @@ open Fidelity.Data.Toml
 open Fidelity.Data.Csv
 open Fidelity.Data.Yaml
 open Fidelity.Data.Xml
+open Fidelity.Data.Markdown
 
 [<FidelityExtern("kernel32", "QueryPerformanceCounter", Ret = Sint32)>]
 val w_qpc ([<ByRef(WriteOnly); Abi(Sint64)>] outTick: int array) : int
@@ -51,6 +52,8 @@ let main () : int =
     let yamlLen = st.[ST_SRC_LEN]
     let xmlBuf  = readFileBytes (String.concat2 dir "sample.xml") st
     let xmlLen  = st.[ST_SRC_LEN]
+    let mdBuf   = readFileBytes (String.concat2 dir "sample.md") st
+    let mdLen   = st.[ST_SRC_LEN]
 
     let freq : int array = Array.zeroCreate 1
     let t0 : int array = Array.zeroCreate 1
@@ -58,10 +61,11 @@ let main () : int =
     let _ = w_qpf freq
     let qpf = if freq.[0] > 0 then freq.[0] else 10000000
 
-    let nodes : int array = Array.zeroCreate (4096 * 8)
+    let nodes : int array = Array.zeroCreate (4096 * MD_NODE_STRIDE)
     let attrs : int array = Array.zeroCreate (2048 * 4)
+    let edges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
     let textPool : int array = Array.zeroCreate 65536
-    let meta : int array = Array.zeroCreate 8
+    let meta : int array = Array.zeroCreate 12
     let outBuf : int array = Array.zeroCreate 65536
     let iters = 5000
 
@@ -167,4 +171,34 @@ let main () : int =
         i <- i + 1
     let _ = w_qpc t1
     printRow "XML roundtrip " iters xmlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 11. Markdown parse (GFM + Directives + Hypergraph linker)
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
+        if rc = FD_OK then acc <- acc + mdChildCount nodes meta.[5] + mdEdgeCount meta
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "MD parse      " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 12. Markdown parse + HTML5 render
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
+        if rc = FD_OK then acc <- acc + mdRenderHtml nodes attrs textPool edges meta meta.[5] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "MD -> HTML5   " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
+
+    // 13. Markdown parse + canonical Markdown roundtrip
+    acc <- 0; i <- 0
+    let _ = w_qpc t0
+    while i < iters do
+        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
+        if rc = FD_OK then acc <- acc + mdSerializeMarkdown nodes attrs textPool meta.[5] outBuf
+        i <- i + 1
+    let _ = w_qpc t1
+    printRow "MD roundtrip  " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
     0

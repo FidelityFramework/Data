@@ -16,5 +16,6 @@ sources = [
     "Toml.clef",
     "Csv.clef",
     "Yaml.clef",
-    "Xml.clef"
+    "Xml.clef",
+    "Markdown.clef"
 ]
