@@ -121,12 +121,18 @@ let fdFnv1aSlice (buf: int array) (off: int) (len: int) : int =
             i <- i + 1
     h
 
-/// Skip whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) with 4-wide SIMD fast path for ASCII space runs.
+/// Skip whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) with 16-wide & 4-wide packed-byte SIMD fast path for ASCII space runs.
 let fdSkipWs (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
-    // Fast 4-wide AVX2 skip for runs of ASCII spaces (32)
+    // Fast 16-wide packed-byte SIMD skip for runs of ASCII spaces (32)
+    let mutable simd16 = true
+    while simd16 && p + 16 <= srcLen do
+        invariant (0 <= p && p <= srcLen)
+        if Simd.matchEq16 buf p 32 = 65535 then p <- p + 16
+        else simd16 <- false
+    // Fast 4-wide SIMD skip for remaining space runs
     let mutable simdCont = true
     while simdCont && p + 4 <= srcLen do
         invariant (0 <= p && p <= srcLen)
@@ -149,11 +155,25 @@ let fdSkipInlineWs (buf: int array) (startPos: int) (srcLen: int) : int =
         p <- p + 1
     p
 
-/// Skip to end of current line (does not consume `\n`).
+/// Skip to end of current line (does not consume `\n`) using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
 let fdSkipToEol (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    let mutable hitMask = 0
+    while hitMask = 0 && p + 32 <= srcLen do
+        invariant (0 <= p && p <= srcLen)
+        let m = Simd.matchEq32 buf p 10 ||| Simd.matchEq32 buf p 13
+        if m = 0 then p <- p + 32
+        else hitMask <- m
+    while hitMask = 0 && p + 16 <= srcLen do
+        invariant (0 <= p && p <= srcLen)
+        let m = Simd.matchEq16 buf p 10 ||| Simd.matchEq16 buf p 13
+        if m = 0 then p <- p + 16
+        else hitMask <- m
+    if hitMask <> 0 then
+        let np = p + Bits.ctz hitMask
+        if 0 <= np && np <= srcLen then p <- np
     while p < srcLen && buf.[p] <> 10 && buf.[p] <> 13 do
         invariant (0 <= p && p <= srcLen)
         decreases (srcLen - p)

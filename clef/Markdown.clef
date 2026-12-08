@@ -284,7 +284,7 @@ let mdComputeSlug (src: int array) (off: int) (len: int) (textPool: int array) (
             let b = src.[off + i]
             if mdIsAlphaNum b then
                 if tp >= 0 && tp < tpCap then
-                    textPool.[tp] <- mdToLowerAscii b
+                    textPool.[tp] <- (mdToLowerAscii b) &&& 255
                     tp <- tp + 1
                 prevDash <- false
             elif b = 32 || b = 45 || b = 95 then
@@ -326,17 +326,27 @@ let mdNextLine (src: int array) (p: int) (endPos: int) : int =
     elif src.[p] = 10 then p + 1
     else p
 
-/// Find end of line inside `[startPos .. endPos)` (excluding `\r` / `\n`).
+/// Find end of line inside `[startPos .. endPos)` (excluding `\r` / `\n`) using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
 let mdFindEol (src: int array) (startPos: int) (endPos: int) : int =
     require (endPos >= 0 && endPos <= src.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    // Fast 4-wide SIMD scan skipping blocks containing no LF(10) or CR(13)
-    let mutable fast = true
-    while fast && p + 4 <= endPos do
+    // Fast 32-wide AVX2 packed-byte scan (`vector<32xi8>` + `vpmovmskb` + `tzcnt`)
+    let mutable hitMask = 0
+    while hitMask = 0 && p + 32 <= endPos do
         invariant (0 <= p && p <= endPos)
-        if Simd.matchEq4 src p 10 = 0 && Simd.matchEq4 src p 13 = 0 then p <- p + 4
-        else fast <- false
+        let m = Simd.matchEq32 src p 10 ||| Simd.matchEq32 src p 13
+        if m = 0 then p <- p + 32
+        else hitMask <- m
+    // Fast 16-wide packed-byte scan (`vector<16xi8>` + `pmovmskb` + `tzcnt`)
+    while hitMask = 0 && p + 16 <= endPos do
+        invariant (0 <= p && p <= endPos)
+        let m = Simd.matchEq16 src p 10 ||| Simd.matchEq16 src p 13
+        if m = 0 then p <- p + 16
+        else hitMask <- m
+    if hitMask <> 0 then
+        let np = p + Bits.ctz hitMask
+        if 0 <= np && np <= endPos then p <- np
     while p < endPos && src.[p] <> 10 && src.[p] <> 13 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
@@ -1989,7 +1999,7 @@ let mdFindEdgeTarget (edges: int array) (meta: int array) (srcNodeId: int) (want
 // 8. Zero-Allocation HTML5 Renderer & Canonical Markdown Serializer
 // =========================================================================
 
-/// Bulk-blit HTML-escaped emitter: scans safe runs and copies them via Array.blit.
+/// Bulk-blit HTML-escaped emitter: scans safe runs with 16-wide packed-byte SIMD + `Bits.ctz` and copies via Array.blit.
 let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (off: int) (len: int) (inAttr: bool) : unit =
     require (pos.Length >= 1)
     if off >= 0 && len > 0 && off + len <= textPool.Length then
@@ -2000,9 +2010,25 @@ let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (o
         while i < endOff do
             let runStart = i
             if inAttr then
+                let mutable simdOk = true
+                while simdOk && i + 16 <= endOff do
+                    let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62 ||| Simd.matchEq16 textPool i 34
+                    if m = 0 then i <- i + 16
+                    else
+                        let d = Bits.ctz m
+                        if d >= 0 && d < 16 then i <- i + d
+                        simdOk <- false
                 while i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 && textPool.[i] <> 34 do
                     i <- i + 1
             else
+                let mutable simdOk = true
+                while simdOk && i + 16 <= endOff do
+                    let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62
+                    if m = 0 then i <- i + 16
+                    else
+                        let d = Bits.ctz m
+                        if d >= 0 && d < 16 then i <- i + d
+                        simdOk <- false
                 while i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 do
                     i <- i + 1
             if i > runStart then
