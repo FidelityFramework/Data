@@ -122,175 +122,96 @@ let fdFnv1aSlice (buf: int array) (off: int) (len: int) : int =
             i <- i + 1
     h
 
-/// Skip whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) with O(1) non-ws fast path + 16-wide & 4-wide packed-byte SIMD.
+/// Skip whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) — O(1) non-ws fast path + PHG-inferred 32/16-wide byte SIMD!
 let fdSkipWs (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
     if p < srcLen && buf.[p] > 32 then p
     else
-        // Fast 16-wide packed-byte SIMD skip for runs of ASCII spaces (32)
-        let mutable simd16 = true
-        while simd16 && p + 16 <= srcLen do
-            invariant (0 <= p && p <= srcLen)
-            if Simd.matchEq16 buf p 32 = 65535 then p <- p + 16
-            else simd16 <- false
-        // Fast 4-wide SIMD skip for remaining space runs
-        let mutable simdCont = true
-        while simdCont && p + 4 <= srcLen do
-            invariant (0 <= p && p <= srcLen)
-            if Simd.matchEq4 buf p 32 = 15 then p <- p + 4
-            else simdCont <- false
-        while p < srcLen && fdIsWs buf.[p] do
+        while p < srcLen && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do
             invariant (0 <= p && p <= srcLen)
             decreases (srcLen - p)
             p <- p + 1
         p
 
-/// Skip horizontal inline whitespace (`' '`, `'\t'`) with O(1) non-ws fast path.
+/// Skip horizontal inline whitespace (`' '`, `'\t'`) — O(1) non-ws fast path + PHG-inferred 32/16-wide byte SIMD!
 let fdSkipInlineWs (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
     if p < srcLen && buf.[p] <> 32 && buf.[p] <> 9 then p
     else
-        while p < srcLen && fdIsInlineWs buf.[p] do
+        while p < srcLen && (buf.[p] = 32 || buf.[p] = 9) do
             invariant (0 <= p && p <= srcLen)
             decreases (srcLen - p)
             p <- p + 1
         p
 
-/// Find first byte equal to `b0` in `[startPos .. endPos)` using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Find first byte equal to `b0` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
 let fdFindByte1 (buf: int array) (startPos: int) (endPos: int) (b0: int) : int =
     require (endPos >= 0 && endPos <= buf.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    let mutable hitMask = 0
-    while hitMask = 0 && p + 32 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq32 buf p b0
-        if m = 0 then p <- p + 32
-        else hitMask <- m
-    while hitMask = 0 && p + 16 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq16 buf p b0
-        if m = 0 then p <- p + 16
-        else hitMask <- m
-    if hitMask <> 0 then
-        let np = p + Bits.ctz hitMask
-        if 0 <= np && np <= endPos then p <- np
     while p < endPos && buf.[p] <> b0 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
         p <- p + 1
     p
 
-/// Find first byte equal to `b0` or `b1` in `[startPos .. endPos)` using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Find first byte equal to `b0` or `b1` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
 let fdFindByte2 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) : int =
     require (endPos >= 0 && endPos <= buf.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    let mutable hitMask = 0
-    while hitMask = 0 && p + 32 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq32 buf p b0 ||| Simd.matchEq32 buf p b1
-        if m = 0 then p <- p + 32
-        else hitMask <- m
-    while hitMask = 0 && p + 16 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq16 buf p b0 ||| Simd.matchEq16 buf p b1
-        if m = 0 then p <- p + 16
-        else hitMask <- m
-    if hitMask <> 0 then
-        let np = p + Bits.ctz hitMask
-        if 0 <= np && np <= endPos then p <- np
     while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
         p <- p + 1
     p
 
-/// Find first byte equal to `b0`, `b1`, or `b2` in `[startPos .. endPos)` using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Find first byte equal to `b0`, `b1`, or `b2` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
 let fdFindByte3 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) (b2: int) : int =
     require (endPos >= 0 && endPos <= buf.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    let mutable hitMask = 0
-    while hitMask = 0 && p + 32 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq32 buf p b0 ||| Simd.matchEq32 buf p b1 ||| Simd.matchEq32 buf p b2
-        if m = 0 then p <- p + 32
-        else hitMask <- m
-    while hitMask = 0 && p + 16 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq16 buf p b0 ||| Simd.matchEq16 buf p b1 ||| Simd.matchEq16 buf p b2
-        if m = 0 then p <- p + 16
-        else hitMask <- m
-    if hitMask <> 0 then
-        let np = p + Bits.ctz hitMask
-        if 0 <= np && np <= endPos then p <- np
     while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 && buf.[p] <> b2 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
         p <- p + 1
     p
 
-/// Find first byte equal to `b0`, `b1`, `b2`, or `b3` in `[startPos .. endPos)` using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Find first byte equal to `b0`, `b1`, `b2`, or `b3` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
 let fdFindByte4 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) (b2: int) (b3: int) : int =
     require (endPos >= 0 && endPos <= buf.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    let mutable hitMask = 0
-    while hitMask = 0 && p + 32 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq32 buf p b0 ||| Simd.matchEq32 buf p b1 ||| Simd.matchEq32 buf p b2 ||| Simd.matchEq32 buf p b3
-        if m = 0 then p <- p + 32
-        else hitMask <- m
-    while hitMask = 0 && p + 16 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq16 buf p b0 ||| Simd.matchEq16 buf p b1 ||| Simd.matchEq16 buf p b2 ||| Simd.matchEq16 buf p b3
-        if m = 0 then p <- p + 16
-        else hitMask <- m
-    if hitMask <> 0 then
-        let np = p + Bits.ctz hitMask
-        if 0 <= np && np <= endPos then p <- np
     while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 && buf.[p] <> b2 && buf.[p] <> b3 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
         p <- p + 1
     p
 
-/// Skip to end of current line (does not consume `\n`) using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Skip to end of current line (does not consume `\n`) — PHG-inferred 32/16-wide packed-byte SIMD!
 let fdSkipToEol (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
-    fdFindByte2 buf startPos srcLen 10 13
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    while p < srcLen && buf.[p] <> 10 && buf.[p] <> 13 do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
 
-/// Scan plain unescaped JSON string run stopping at `"`, `\`, or control `< 0x20` (4x unrolled fast loop).
+/// Scan plain unescaped JSON string run stopping at `"`, `\`, or control `< 0x20` — PHG-inferred 32/16-wide AVX2/SSE2 SIMD!
 let fdScanJsonPlainRun (buf: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= buf.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
-    let mutable cont = true
-    while cont && p + 4 <= srcLen do
+    while p < srcLen && buf.[p] >= 32 && buf.[p] <> 34 && buf.[p] <> 92 do
         invariant (0 <= p && p <= srcLen)
-        let b0 = buf.[p]
-        let b1 = buf.[p + 1]
-        let b2 = buf.[p + 2]
-        let b3 = buf.[p + 3]
-        if b0 >= 32 && b0 <> 34 && b0 <> 92 &&
-           b1 >= 32 && b1 <> 34 && b1 <> 92 &&
-           b2 >= 32 && b2 <> 34 && b2 <> 92 &&
-           b3 >= 32 && b3 <> 34 && b3 <> 92 then
-            p <- p + 4
-        else
-            cont <- false
-    cont <- true
-    while cont && p < srcLen do
-        invariant (0 <= p && p <= srcLen)
-        let b = buf.[p]
-        if b = 34 || b = 92 || b < 32 then cont <- false
-        else p <- p + 1
+        decreases (srcLen - p)
+        p <- p + 1
     p
 
 // =========================================================================

@@ -211,12 +211,12 @@ let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (tex
                     meta.[3] <- p
                 false
 
-/// Skip contiguous ASCII digits `[0-9]*` from `startPos` within `[0 .. srcLen)`.
+/// Skip contiguous ASCII digits `[0-9]*` from `startPos` within `[0 .. srcLen)` — PHG-inferred 32/16-wide byte SIMD!
 let jsonSkipDigits (src: int array) (startPos: int) (srcLen: int) : int =
     require (srcLen >= 0 && srcLen <= src.Length)
     ensure fun r -> 0 <= r && r <= srcLen
     let mutable p = if startPos < 0 then 0 elif startPos <= srcLen then startPos else srcLen
-    while p < srcLen && fdIsDigit src.[p] do
+    while p < srcLen && src.[p] >= 48 && src.[p] <= 57 do
         invariant (0 <= p && p <= srcLen)
         decreases (srcLen - p)
         p <- p + 1

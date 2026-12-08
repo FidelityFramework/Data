@@ -326,27 +326,11 @@ let mdNextLine (src: int array) (p: int) (endPos: int) : int =
     elif src.[p] = 10 then p + 1
     else p
 
-/// Find end of line inside `[startPos .. endPos)` (excluding `\r` / `\n`) using 32-wide & 16-wide packed-byte SIMD + `Bits.ctz`.
+/// Find end of line inside `[startPos .. endPos)` (excluding `\r` / `\n`) — PHG-inferred 32/16-wide packed-byte SIMD!
 let mdFindEol (src: int array) (startPos: int) (endPos: int) : int =
     require (endPos >= 0 && endPos <= src.Length)
     ensure fun r -> 0 <= r && r <= endPos
     let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
-    // Fast 32-wide AVX2 packed-byte scan (`vector<32xi8>` + `vpmovmskb` + `tzcnt`)
-    let mutable hitMask = 0
-    while hitMask = 0 && p + 32 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq32 src p 10 ||| Simd.matchEq32 src p 13
-        if m = 0 then p <- p + 32
-        else hitMask <- m
-    // Fast 16-wide packed-byte scan (`vector<16xi8>` + `pmovmskb` + `tzcnt`)
-    while hitMask = 0 && p + 16 <= endPos do
-        invariant (0 <= p && p <= endPos)
-        let m = Simd.matchEq16 src p 10 ||| Simd.matchEq16 src p 13
-        if m = 0 then p <- p + 16
-        else hitMask <- m
-    if hitMask <> 0 then
-        let np = p + Bits.ctz hitMask
-        if 0 <= np && np <= endPos then p <- np
     while p < endPos && src.[p] <> 10 && src.[p] <> 13 do
         invariant (0 <= p && p <= endPos)
         decreases (endPos - p)
