@@ -43,17 +43,17 @@ let main () : int =
     let dir = "C:/wk/ClefWorkspace/Fidelity.Data/clef/bench/corpus/"
     let st : int array = Array.zeroCreate 64
     let tomlBuf = readFileBytes (String.concat2 dir "sample.toml") st
-    let tomlLen = st.[ST_SRC_LEN]
+    let tomlLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let jsonBuf = readFileBytes (String.concat2 dir "sample.json") st
-    let jsonLen = st.[ST_SRC_LEN]
+    let jsonLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let csvBuf  = readFileBytes (String.concat2 dir "sample.csv") st
-    let csvLen  = st.[ST_SRC_LEN]
+    let csvLen  = st.[(stSlotIdx StateSlot.SrcLen)]
     let yamlBuf = readFileBytes (String.concat2 dir "sample.yaml") st
-    let yamlLen = st.[ST_SRC_LEN]
+    let yamlLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let xmlBuf  = readFileBytes (String.concat2 dir "sample.xml") st
-    let xmlLen  = st.[ST_SRC_LEN]
+    let xmlLen  = st.[(stSlotIdx StateSlot.SrcLen)]
     let mdBuf   = readFileBytes (String.concat2 dir "sample.md") st
-    let mdLen   = st.[ST_SRC_LEN]
+    let mdLen   = st.[(stSlotIdx StateSlot.SrcLen)]
 
     let freq : int array = Array.zeroCreate 1
     let t0 : int array = Array.zeroCreate 1
@@ -61,9 +61,16 @@ let main () : int =
     let _ = w_qpf freq
     let qpf = if freq.[0] > 0 then freq.[0] else 10000000
 
-    let nodes : int array = Array.zeroCreate (4096 * MD_NODE_STRIDE)
-    let attrs : int array = Array.zeroCreate (2048 * 4)
-    let edges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
+    let tomlNodes = tomlNodeSoaCreate 4096
+    let jsonNodes = jsonNodeSoaCreate 4096
+    let csvRows = csvRowSoaCreate 4096
+    let csvFlds = csvFldSoaCreate 4096
+    let yamlNodes = yamlNodeSoaCreate 4096
+    let xmlNodes = xmlNodeSoaCreate 4096
+    let xmlAttrs = xmlAttrSoaCreate 2048
+    let mdNodes = mdNodeSoaCreate 4096
+    let mdAttrs = mdAttrSoaCreate 2048
+    let mdEdges = mdEdgeSoaCreate 512
     let textPool : int array = Array.zeroCreate 65536
     let meta : int array = Array.zeroCreate 12
     let outBuf : int array = Array.zeroCreate 65536
@@ -76,8 +83,8 @@ let main () : int =
     let mutable i = 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = tomlParseBytes tomlBuf tomlLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + tomlChildCount nodes meta.[4]
+        let rc = tomlParseBytes tomlBuf tomlLen tomlNodes textPool meta
+        if rc = FD_OK then acc <- acc + tomlChildCount tomlNodes meta.[4]
         i <- i + 1
     let _ = w_qpc t1
     printRow "TOML parse    " iters tomlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -86,8 +93,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = tomlParseBytes tomlBuf tomlLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + tomlSerialize nodes textPool meta.[4] outBuf
+        let rc = tomlParseBytes tomlBuf tomlLen tomlNodes textPool meta
+        if rc = FD_OK then acc <- acc + tomlSerialize tomlNodes textPool meta.[4] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "TOML roundtrip" iters tomlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -96,8 +103,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = jsonParseBytes jsonBuf jsonLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + jsonCount nodes meta.[4]
+        let rc = jsonParseBytes jsonBuf jsonLen jsonNodes textPool meta
+        if rc = FD_OK then acc <- acc + jsonCount jsonNodes meta.[4]
         i <- i + 1
     let _ = w_qpc t1
     printRow "JSON parse    " iters jsonLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -106,8 +113,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = jsonParseBytes jsonBuf jsonLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + jsonSerialize nodes textPool meta.[4] outBuf
+        let rc = jsonParseBytes jsonBuf jsonLen jsonNodes textPool meta
+        if rc = FD_OK then acc <- acc + jsonSerialize jsonNodes textPool meta.[4] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "JSON roundtrip" iters jsonLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -116,7 +123,7 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = csvParseBytes csvBuf csvLen 44 true nodes attrs textPool meta
+        let rc = csvParseBytes csvBuf csvLen 44 true csvRows csvFlds textPool meta
         if rc = FD_OK then acc <- acc + csvDataRowCount meta
         i <- i + 1
     let _ = w_qpc t1
@@ -126,8 +133,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = csvParseBytes csvBuf csvLen 44 true nodes attrs textPool meta
-        if rc = FD_OK then acc <- acc + csvSerialize nodes attrs textPool meta 44 outBuf
+        let rc = csvParseBytes csvBuf csvLen 44 true csvRows csvFlds textPool meta
+        if rc = FD_OK then acc <- acc + csvSerialize csvRows csvFlds textPool meta 44 outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "CSV roundtrip " iters csvLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -136,8 +143,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = yamlParseBytes yamlBuf yamlLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + yamlCount nodes meta.[4]
+        let rc = yamlParseBytes yamlBuf yamlLen yamlNodes textPool meta
+        if rc = FD_OK then acc <- acc + yamlCount yamlNodes meta.[4]
         i <- i + 1
     let _ = w_qpc t1
     printRow "YAML parse    " iters yamlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -146,8 +153,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = yamlParseBytes yamlBuf yamlLen nodes textPool meta
-        if rc = FD_OK then acc <- acc + yamlSerialize nodes textPool meta.[4] outBuf
+        let rc = yamlParseBytes yamlBuf yamlLen yamlNodes textPool meta
+        if rc = FD_OK then acc <- acc + yamlSerialize yamlNodes textPool meta.[4] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "YAML roundtrip" iters yamlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -156,8 +163,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = xmlParseBytes xmlBuf xmlLen nodes attrs textPool meta
-        if rc = FD_OK then acc <- acc + xmlChildCount nodes meta.[5]
+        let rc = xmlParseBytes xmlBuf xmlLen xmlNodes xmlAttrs textPool meta
+        if rc = FD_OK then acc <- acc + xmlChildCount xmlNodes meta.[5]
         i <- i + 1
     let _ = w_qpc t1
     printRow "XML parse     " iters xmlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -166,8 +173,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = xmlParseBytes xmlBuf xmlLen nodes attrs textPool meta
-        if rc = FD_OK then acc <- acc + xmlSerialize nodes attrs textPool meta.[5] outBuf
+        let rc = xmlParseBytes xmlBuf xmlLen xmlNodes xmlAttrs textPool meta
+        if rc = FD_OK then acc <- acc + xmlSerialize xmlNodes xmlAttrs textPool meta.[5] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "XML roundtrip " iters xmlLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -176,8 +183,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
-        if rc = FD_OK then acc <- acc + mdChildCount nodes meta.[5] + mdEdgeCount meta
+        let rc = mdParseBytes mdBuf mdLen mdNodes mdAttrs textPool mdEdges meta
+        if rc = FD_OK then acc <- acc + mdChildCount mdNodes meta.[5] + mdEdgeCount meta
         i <- i + 1
     let _ = w_qpc t1
     printRow "MD parse      " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -186,8 +193,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
-        if rc = FD_OK then acc <- acc + mdRenderHtml nodes attrs textPool edges meta meta.[5] outBuf
+        let rc = mdParseBytes mdBuf mdLen mdNodes mdAttrs textPool mdEdges meta
+        if rc = FD_OK then acc <- acc + mdRenderHtml mdNodes mdAttrs textPool mdEdges meta meta.[5] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "MD -> HTML5   " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc
@@ -196,8 +203,8 @@ let main () : int =
     acc <- 0; i <- 0
     let _ = w_qpc t0
     while i < iters do
-        let rc = mdParseBytes mdBuf mdLen nodes attrs textPool edges meta
-        if rc = FD_OK then acc <- acc + mdSerializeMarkdown nodes attrs textPool meta.[5] outBuf
+        let rc = mdParseBytes mdBuf mdLen mdNodes mdAttrs textPool mdEdges meta
+        if rc = FD_OK then acc <- acc + mdSerializeMarkdown mdNodes mdAttrs textPool meta.[5] outBuf
         i <- i + 1
     let _ = w_qpc t1
     printRow "MD roundtrip  " iters mdLen (((t1.[0] - t0.[0]) * 1000000) / qpf) acc

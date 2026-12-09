@@ -23,13 +23,11 @@ open Fidelity.Data.SpanScanner
 //           - Inline text directives (:name[label]{#id .cls k="v"})
 //       * Footnote definitions ([^id]: ...) & inline footnote refs ([^id])
 //       * Display math blocks ($$...$$) & inline math ($...$)
-//   - Settled SoA Arena Document Hypergraph:
-//       * nodes (stride 10):
-//           [+0] kind        [+1] data0       [+2] data1
-//           [+3] aux0        [+4] aux1        [+5] firstAttrId
-//           [+6] attrCount   [+7] firstChild  [+8] childCount   [+9] nextSibling
-//       * attrs (stride 4): [nameOff, nameLen, valOff, valLen]
-//       * edges (stride 4): [edgeKind, srcNodeId, dstNodeId, aux]
+//   - RFC 0007 Arena-backed StructOfArrays Document Hypergraph:
+//       * MdNodeSoA = { Core: MdNodeCoreSoA (Kind, D0, D1, A0, A1, FirstAttr);
+//                       Tree: MdNodeTreeSoA (AttrCnt, FirstChild, ChildCnt, NextSib, LastChild) }
+//       * MdAttrSoA = { NameOff, NameLen, ValOff, ValLen }
+//       * MdEdgeSoA = { Kind, Src, Dst, Aux }
 //       * meta (len >= 12):
 //           [0]=nodeCnt, [1]=attrCnt, [2]=textLen, [3]=errCode,
 //           [4]=errPos,  [5]=rootId,  [6]=edgeCnt, [7]=defCnt
@@ -101,29 +99,91 @@ let [<Literal>] MD_EDGE_FOOTNOTE_REF = 2
 let [<Literal>] MD_EDGE_HEADING_ANCHOR = 3
 let [<Literal>] MD_EDGE_DIRECTIVE_ANCHOR = 4
 
-// Flat SoA strides & safety bounds
-// nodes (stride 11):
-//   [+0] kind, [+1] d0, [+2] d1, [+3] a0, [+4] a1,
-//   [+5] firstAttr, [+6] attrCount, [+7] firstChild, [+8] childCount, [+9] nextSibling, [+10] lastChild
-let [<Literal>] MD_NODE_STRIDE = 11
-let [<Literal>] MD_ATTR_STRIDE = 4
-let [<Literal>] MD_EDGE_STRIDE = 4
+// RFC 0007 Arena-backed StructOfArrays layout & safety bounds
+let [<Literal>] MD_NODE_COLS = 11
+let [<Literal>] MD_ATTR_COLS = 4
+let [<Literal>] MD_EDGE_COLS = 4
 let [<Literal>] MD_MAX_DEPTH = 32
+
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type MdNodeCoreSoA =
+    { Kind: View<int>
+      D0: View<int>
+      D1: View<int>
+      A0: View<int>
+      A1: View<int>
+      FirstAttr: View<int> }
+
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type MdNodeTreeSoA =
+    { AttrCnt: View<int>
+      FirstChild: View<int>
+      ChildCnt: View<int>
+      NextSib: View<int>
+      LastChild: View<int> }
+
+[<Struct>]
+type MdNodeSoA =
+    { Core: MdNodeCoreSoA
+      Tree: MdNodeTreeSoA }
+
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type MdAttrSoA =
+    { NameOff: View<int>
+      NameLen: View<int>
+      ValOff: View<int>
+      ValLen: View<int> }
+
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type MdEdgeSoA =
+    { Kind: View<int>
+      Src: View<int>
+      Dst: View<int>
+      Aux: View<int> }
+
+let mdNodeSoaCreate (cap: int) : MdNodeSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * MD_NODE_COLS + 16)
+    let core : MdNodeCoreSoA =
+        { Kind = Arena.alloc a n
+          D0 = Arena.alloc a n
+          D1 = Arena.alloc a n
+          A0 = Arena.alloc a n
+          A1 = Arena.alloc a n
+          FirstAttr = Arena.alloc a n }
+    let tree : MdNodeTreeSoA =
+        { AttrCnt = Arena.alloc a n
+          FirstChild = Arena.alloc a n
+          ChildCnt = Arena.alloc a n
+          NextSib = Arena.alloc a n
+          LastChild = Arena.alloc a n }
+    { Core = core; Tree = tree }
+
+let mdAttrSoaCreate (cap: int) : MdAttrSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * MD_ATTR_COLS + 16)
+    { NameOff = Arena.alloc a n
+      NameLen = Arena.alloc a n
+      ValOff = Arena.alloc a n
+      ValLen = Arena.alloc a n }
+
+let mdEdgeSoaCreate (cap: int) : MdEdgeSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * MD_EDGE_COLS + 16)
+    { Kind = Arena.alloc a n
+      Src = Arena.alloc a n
+      Dst = Arena.alloc a n
+      Aux = Arena.alloc a n }
 
 // Compile-time ProofKernel invariants (zero runtime MLIR ops)
 prove md_soa_layout_disjoint =
     ensure (
         MD_DOCUMENT = 0 && MD_MATH_BLOCK = 19 && MD_TEXT = 20 && MD_MATH_INLINE = 36
-        && MD_NODE_STRIDE = 11 && MD_ATTR_STRIDE = 4 && MD_EDGE_STRIDE = 4
+        && MD_NODE_COLS = 11 && MD_ATTR_COLS = 4 && MD_EDGE_COLS = 4
         && MD_EDGE_LINK_REF = 1 && MD_EDGE_FOOTNOTE_REF = 2
         && MD_EDGE_HEADING_ANCHOR = 3 && MD_EDGE_DIRECTIVE_ANCHOR = 4
         && MD_MAX_DEPTH = 32
     )
-
-prove md_node_slot_in_bounds (id: int) (capNodes: int) =
-    require (0 <= id && id < capNodes && capNodes <= 1048576)
-    let o = id * MD_NODE_STRIDE
-    ensure (o >= 0 && o + 10 < capNodes * MD_NODE_STRIDE)
 
 // =========================================================================
 // 1. Arena Allocators, Text Pool Helpers, & Hypergraph Edge Builders
@@ -140,65 +200,62 @@ let mdReset (meta: int array) : unit =
     meta.[6] <- 0
     meta.[7] <- 0
 
-let mdAllocNode (nodes: int array) (meta: int array) (kind: int) (d0: int) (d1: int) (a0: int) (a1: int) : int =
+let mdAllocNode (nodes: MdNodeSoA) (meta: int array) (kind: int) (d0: int) (d1: int) (a0: int) (a1: int) : int =
     require (meta.Length >= 8)
+    ensure fun r -> r = -1 || (0 <= r && r < nodes.Core.Kind.Length && r < nodes.Tree.AttrCnt.Length)
     let id = meta.[0]
-    let o = id * MD_NODE_STRIDE
-    if id >= 0 && o + MD_NODE_STRIDE <= nodes.Length then
-        nodes.[o] <- kind
-        nodes.[o + 1] <- d0
-        nodes.[o + 2] <- d1
-        nodes.[o + 3] <- a0
-        nodes.[o + 4] <- a1
-        nodes.[o + 5] <- -1
-        nodes.[o + 6] <- 0
-        nodes.[o + 7] <- -1
-        nodes.[o + 8] <- 0
-        nodes.[o + 9] <- -1
-        nodes.[o + 10] <- -1
+    if id >= 0 && id < nodes.Core.Kind.Length && id < nodes.Tree.AttrCnt.Length then
+        nodes.Core.Kind.[id] <- kind
+        nodes.Core.D0.[id] <- d0
+        nodes.Core.D1.[id] <- d1
+        nodes.Core.A0.[id] <- a0
+        nodes.Core.A1.[id] <- a1
+        nodes.Core.FirstAttr.[id] <- -1
+        nodes.Tree.AttrCnt.[id] <- 0
+        nodes.Tree.FirstChild.[id] <- -1
+        nodes.Tree.ChildCnt.[id] <- 0
+        nodes.Tree.NextSib.[id] <- -1
+        nodes.Tree.LastChild.[id] <- -1
         meta.[0] <- id + 1
         id
     else
         meta.[3] <- FD_ERR_OVERFLOW
         -1
 
-/// O(1) child append using the `[+10]` tail pointer (`lastChild`).
-let mdAppendChild (nodes: int array) (parentId: int) (childId: int) : unit =
-    if parentId >= 0 && childId >= 0 && parentId * MD_NODE_STRIDE + 10 < nodes.Length && childId * MD_NODE_STRIDE + 10 < nodes.Length then
-        nodes.[childId * MD_NODE_STRIDE + 9] <- -1
-        let po = parentId * MD_NODE_STRIDE
-        let last = nodes.[po + 10]
+/// O(1) child append using the tail pointer (`LastChild`).
+let mdAppendChild (nodes: MdNodeSoA) (parentId: int) (childId: int) : unit =
+    if parentId >= 0 && childId >= 0 && parentId < nodes.Tree.AttrCnt.Length && childId < nodes.Tree.AttrCnt.Length then
+        nodes.Tree.NextSib.[childId] <- -1
+        let last = nodes.Tree.LastChild.[parentId]
         if last < 0 then
-            nodes.[po + 7] <- childId
-        elif last * MD_NODE_STRIDE + 9 < nodes.Length then
-            nodes.[last * MD_NODE_STRIDE + 9] <- childId
-        nodes.[po + 10] <- childId
-        nodes.[po + 8] <- nodes.[po + 8] + 1
+            nodes.Tree.FirstChild.[parentId] <- childId
+        elif last < nodes.Tree.NextSib.Length then
+            nodes.Tree.NextSib.[last] <- childId
+        nodes.Tree.LastChild.[parentId] <- childId
+        nodes.Tree.ChildCnt.[parentId] <- nodes.Tree.ChildCnt.[parentId] + 1
 
-let mdAllocAttr (attrs: int array) (meta: int array) (kOff: int) (kLen: int) (vOff: int) (vLen: int) : int =
+let mdAllocAttr (attrs: MdAttrSoA) (meta: int array) (kOff: int) (kLen: int) (vOff: int) (vLen: int) : int =
     require (meta.Length >= 8)
     let ai = meta.[1]
-    let ao = ai * MD_ATTR_STRIDE
-    if ai >= 0 && ao + MD_ATTR_STRIDE <= attrs.Length then
-        attrs.[ao] <- kOff
-        attrs.[ao + 1] <- kLen
-        attrs.[ao + 2] <- vOff
-        attrs.[ao + 3] <- vLen
+    if ai >= 0 && ai < attrs.NameOff.Length then
+        attrs.NameOff.[ai] <- kOff
+        attrs.NameLen.[ai] <- kLen
+        attrs.ValOff.[ai] <- vOff
+        attrs.ValLen.[ai] <- vLen
         meta.[1] <- ai + 1
         ai
     else
         meta.[3] <- FD_ERR_OVERFLOW
         -1
 
-let mdAddEdge (edges: int array) (meta: int array) (edgeKind: int) (srcId: int) (dstId: int) (aux: int) : int =
+let mdAddEdge (edges: MdEdgeSoA) (meta: int array) (edgeKind: int) (srcId: int) (dstId: int) (aux: int) : int =
     require (meta.Length >= 8)
     let ei = meta.[6]
-    let eo = ei * MD_EDGE_STRIDE
-    if ei >= 0 && eo + MD_EDGE_STRIDE <= edges.Length then
-        edges.[eo] <- edgeKind
-        edges.[eo + 1] <- srcId
-        edges.[eo + 2] <- dstId
-        edges.[eo + 3] <- aux
+    if ei >= 0 && ei < edges.Kind.Length then
+        edges.Kind.[ei] <- edgeKind
+        edges.Src.[ei] <- srcId
+        edges.Dst.[ei] <- dstId
+        edges.Aux.[ei] <- aux
         meta.[6] <- ei + 1
         ei
     else -1
@@ -342,8 +399,8 @@ let mdFindEol (src: int array) (startPos: int) (endPos: int) : int =
 // =========================================================================
 
 /// Parse `{...}` attribute block starting at `src.[s]` (`{`).
-/// Populates `attrs`, sets `nodes.[nodeId*10 + 5..6]`, and returns index right after `}` (or `s` if not valid).
-let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) : int =
+/// Populates `attrs`, sets `FirstAttr` / `AttrCnt`, and returns index right after `}` (or `s` if not valid).
+let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8 && e >= 0 && e <= src.Length)
     if s < 0 || s >= e || src.[s] <> 123 then s
     else
@@ -431,13 +488,12 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: in
                             let ko = mdPoolCopy src ks kl textPool meta
                             let vo = mdPoolStr "true" textPool meta
                             if mdAllocAttr attrs meta ko kl vo 4 >= 0 then added <- added + 1
-            if added > 0 && nodeId >= 0 && nodeId * MD_NODE_STRIDE + 6 < nodes.Length then
-                let no = nodeId * MD_NODE_STRIDE
-                if nodes.[no + 5] < 0 then
-                    nodes.[no + 5] <- firstAttr
-                    nodes.[no + 6] <- added
+            if added > 0 && nodeId >= 0 && nodeId < nodes.Core.FirstAttr.Length && nodeId < nodes.Tree.AttrCnt.Length then
+                if nodes.Core.FirstAttr.[nodeId] < 0 then
+                    nodes.Core.FirstAttr.[nodeId] <- firstAttr
+                    nodes.Tree.AttrCnt.[nodeId] <- added
                 else
-                    nodes.[no + 6] <- nodes.[no + 6] + added
+                    nodes.Tree.AttrCnt.[nodeId] <- nodes.Tree.AttrCnt.[nodeId] + added
             closeP + 1
 
 // =========================================================================
@@ -487,7 +543,7 @@ let mdTryDecodeEntity (src: int array) (p: int) (e: int) (outBuf: int array) (ou
             else -1
 
 /// Flush accumulated literal text run in `textPool.[runStart .. tp)` as an `MD_TEXT` child of `parentId`.
-let mdFlushTextRun (parentId: int) (runStart: int) (tp: int) (nodes: int array) (meta: int array) : unit =
+let mdFlushTextRun (parentId: int) (runStart: int) (tp: int) (nodes: MdNodeSoA) (meta: int array) : unit =
     require (meta.Length >= 8)
     let len = tp - runStart
     if len > 0 then
@@ -623,7 +679,7 @@ let mdFindDelimClose (src: int array) (startP: int) (e: int) (ch: int) (runLen: 
 
 /// Parse GFM + extended inline content inside `src.[s .. e)` and append children directly to `parentId`.
 /// Zero heap allocations: uses scalar `tp` register, 32-bit bitmask bulk-blit fast path, and shared `scratch`.
-let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
+let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
     require (meta.Length >= 8 && scratch.Length >= 80 && e >= 0 && e <= src.Length && depth >= 0 && depth <= MD_MAX_DEPTH)
     decreases (MD_MAX_DEPTH - depth)
     if s >= e || parentId < 0 || depth >= MD_MAX_DEPTH then ()
@@ -837,8 +893,8 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                                     let ko = mdPoolStr "title" textPool meta
                                     let ai = mdAllocAttr attrs meta ko 5 dTitOff dTitLen
                                     if ai >= 0 then
-                                        nodes.[ln * MD_NODE_STRIDE + 5] <- ai
-                                        nodes.[ln * MD_NODE_STRIDE + 6] <- 1
+                                        nodes.Core.FirstAttr.[ln] <- ai
+                                        nodes.Tree.AttrCnt.[ln] <- 1
                                 mdParseInlines src (openBr + 1) closeBr ln nodes attrs textPool meta scratch (depth + 1)
                                 mdAppendChild nodes parentId ln
                             p <- dNextP
@@ -1119,7 +1175,7 @@ let mdParseTableDelimRow (src: int array) (s0: int) (e0: int) (scratch: int arra
             if ok && cols > 0 then cols else 0
 
 /// Split one GFM pipe table row into cells and parse inlines into `rowId`.
-let mdParseTableRow (src: int array) (s0: int) (e0: int) (rowId: int) (colCnt: int) (isHeader: bool) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
+let mdParseTableRow (src: int array) (s0: int) (e0: int) (rowId: int) (colCnt: int) (isHeader: bool) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
     require (meta.Length >= 8 && scratch.Length >= 80 && e0 >= 0 && e0 <= src.Length && depth >= 0 && depth < MD_MAX_DEPTH)
     let mutable s = s0
     let mutable e = e0
@@ -1151,7 +1207,7 @@ let mdParseTableRow (src: int array) (s0: int) (e0: int) (rowId: int) (colCnt: i
 
 /// Try to parse a link reference definition `[label]: url "title"` on `[p .. eol)`.
 /// Returns true if parsed and appended to `parentId`.
-let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) : bool =
+let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) : bool =
     require (meta.Length >= 8 && eol >= 0 && eol <= src.Length)
     if p >= eol || src.[p] <> 91 || (p + 1 < eol && src.[p + 1] = 94) then false
     else
@@ -1193,8 +1249,8 @@ let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (node
                                 let ko = mdPoolStr "title" textPool meta
                                 let ai = mdAllocAttr attrs meta ko 5 tOff tLen
                                 if ai >= 0 then
-                                    nodes.[dn * MD_NODE_STRIDE + 5] <- ai
-                                    nodes.[dn * MD_NODE_STRIDE + 6] <- 1
+                                    nodes.Core.FirstAttr.[dn] <- ai
+                                    nodes.Tree.AttrCnt.[dn] <- 1
                             mdAppendChild nodes parentId dn
                             meta.[7] <- meta.[7] + 1
                         true
@@ -1222,8 +1278,8 @@ let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (node
                             let ko = mdPoolStr "title" textPool meta
                             let ai = mdAllocAttr attrs meta ko 5 tOff tLen
                             if ai >= 0 then
-                                nodes.[dn * MD_NODE_STRIDE + 5] <- ai
-                                nodes.[dn * MD_NODE_STRIDE + 6] <- 1
+                                nodes.Core.FirstAttr.[dn] <- ai
+                                nodes.Tree.AttrCnt.[dn] <- 1
                         mdAppendChild nodes parentId dn
                         meta.[7] <- meta.[7] + 1
                     true
@@ -1248,7 +1304,7 @@ let mdInterruptsParagraph (src: int array) (p: int) (eol: int) (endPos: int) : b
 // 5. Recursive Block Parser (GFM + Generic Directives + Frontmatter + Math)
 // =========================================================================
 
-let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
+let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
     require (meta.Length >= 8 && scratch.Length >= 80 && startPos >= 0 && endPos >= startPos && endPos <= src.Length && depth >= 0 && depth <= MD_MAX_DEPTH)
     decreases (MD_MAX_DEPTH - depth)
     if depth >= MD_MAX_DEPTH then
@@ -1826,63 +1882,60 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
 //    and internal `#anchor` links -> MD_HEADING / `#id` directives as dense hyperedges!
 // =========================================================================
 
-let mdNodeAttrSpan (nodes: int array) (attrs: int array) (textPool: int array) (nodeId: int) (attrName: string) (outSpan: int array) (outOff: int) : bool =
+let mdNodeAttrSpan (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (nodeId: int) (attrName: string) (outSpan: int array) (outOff: int) : bool =
     require (outOff >= 0 && outOff + 1 < outSpan.Length)
-    if nodeId < 0 || nodeId * MD_NODE_STRIDE + 6 >= nodes.Length then false
+    if nodeId < 0 || nodeId >= nodes.Core.FirstAttr.Length || nodeId >= nodes.Tree.AttrCnt.Length then false
     else
-        let aStart = nodes.[nodeId * MD_NODE_STRIDE + 5]
-        let aCnt = nodes.[nodeId * MD_NODE_STRIDE + 6]
+        let aStart = nodes.Core.FirstAttr.[nodeId]
+        let aCnt = nodes.Tree.AttrCnt.[nodeId]
         let mutable found = false
         let mutable i = 0
         while i < aCnt && not found do
-            let ao = (aStart + i) * MD_ATTR_STRIDE
-            if ao + 3 < attrs.Length && fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] attrName then
-                outSpan.[outOff] <- attrs.[ao + 2]
-                outSpan.[outOff + 1] <- attrs.[ao + 3]
+            let ai = aStart + i
+            if ai >= 0 && ai < attrs.NameOff.Length && fdBytesEqStr textPool attrs.NameOff.[ai] attrs.NameLen.[ai] attrName then
+                outSpan.[outOff] <- attrs.ValOff.[ai]
+                outSpan.[outOff + 1] <- attrs.ValLen.[ai]
                 found <- true
             i <- i + 1
         found
 
-let mdLinkHypergraph (nodes: int array) (attrs: int array) (textPool: int array) (edges: int array) (meta: int array) (scratch: int array) : unit =
+let mdLinkHypergraph (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (edges: MdEdgeSoA) (meta: int array) (scratch: int array) : unit =
     require (meta.Length >= 8 && scratch.Length >= 16)
     let nCnt = meta.[0]
     let hasDefs = meta.[7] > 0
     let mutable i = 0
     while i < nCnt do
-        let o = i * MD_NODE_STRIDE
-        if o + 9 < nodes.Length then
-            let k = nodes.[o]
+        if i < nodes.Core.Kind.Length then
+            let k = nodes.Core.Kind.[i]
             if (k = MD_LINK_REF || k = MD_IMAGE_REF) && hasDefs then
-                let rOff = nodes.[o + 3]
-                let rLen = nodes.[o + 4]
+                let rOff = nodes.Core.A0.[i]
+                let rLen = nodes.Core.A1.[i]
                 let mutable j = 0
                 let mutable matched = -1
                 while j < nCnt && matched < 0 do
-                    let jo = j * MD_NODE_STRIDE
-                    if jo + 4 < nodes.Length && nodes.[jo] = MD_LINK_DEF then
-                        if mdLabelEq textPool rOff rLen textPool nodes.[jo + 1] nodes.[jo + 2] then
+                    if j < nodes.Core.Kind.Length && nodes.Core.Kind.[j] = MD_LINK_DEF then
+                        if mdLabelEq textPool rOff rLen textPool nodes.Core.D0.[j] nodes.Core.D1.[j] then
                             matched <- j
                     j <- j + 1
                 if matched >= 0 then
                     let _ = mdAddEdge edges meta MD_EDGE_LINK_REF i matched 0
                     ()
             elif k = MD_FOOTNOTE_REF && hasDefs then
-                let fOff = nodes.[o + 1]
-                let fLen = nodes.[o + 2]
+                let fOff = nodes.Core.D0.[i]
+                let fLen = nodes.Core.D1.[i]
                 let mutable j = 0
                 let mutable matched = -1
                 while j < nCnt && matched < 0 do
-                    let jo = j * MD_NODE_STRIDE
-                    if jo + 2 < nodes.Length && nodes.[jo] = MD_FOOTNOTE_DEF then
-                        if mdLabelEq textPool fOff fLen textPool nodes.[jo + 1] nodes.[jo + 2] then
+                    if j < nodes.Core.Kind.Length && nodes.Core.Kind.[j] = MD_FOOTNOTE_DEF then
+                        if mdLabelEq textPool fOff fLen textPool nodes.Core.D0.[j] nodes.Core.D1.[j] then
                             matched <- j
                     j <- j + 1
                 if matched >= 0 then
                     let _ = mdAddEdge edges meta MD_EDGE_FOOTNOTE_REF i matched 0
                     ()
             elif k = MD_LINK then
-                let uOff = nodes.[o + 3]
-                let uLen = nodes.[o + 4]
+                let uOff = nodes.Core.A0.[i]
+                let uLen = nodes.Core.A1.[i]
                 if uLen >= 2 && uOff >= 0 && uOff + uLen <= textPool.Length && textPool.[uOff] = 35 then
                     let fragOff = uOff + 1
                     let fragLen = uLen - 1
@@ -1890,14 +1943,13 @@ let mdLinkHypergraph (nodes: int array) (attrs: int array) (textPool: int array)
                     let mutable matched = -1
                     let mutable mKind = 0
                     while j < nCnt && matched < 0 do
-                        let jo = j * MD_NODE_STRIDE
-                        if jo + 6 < nodes.Length then
-                            let jk = nodes.[jo]
+                        if j < nodes.Core.Kind.Length then
+                            let jk = nodes.Core.Kind.[j]
                             if jk = MD_HEADING then
                                 let hasExplicit = mdNodeAttrSpan nodes attrs textPool j "id" scratch 13
                                 if hasExplicit && fdBytesEq textPool fragOff fragLen textPool scratch.[13] scratch.[14] then
                                     matched <- j; mKind <- MD_EDGE_HEADING_ANCHOR
-                                elif not hasExplicit && fdBytesEq textPool fragOff fragLen textPool nodes.[jo + 3] nodes.[jo + 4] then
+                                elif not hasExplicit && fdBytesEq textPool fragOff fragLen textPool nodes.Core.A0.[j] nodes.Core.A1.[j] then
                                     matched <- j; mKind <- MD_EDGE_HEADING_ANCHOR
                             elif jk = MD_DIRECTIVE_CONTAINER || jk = MD_DIRECTIVE_LEAF || jk = MD_DIRECTIVE_INLINE then
                                 if mdNodeAttrSpan nodes attrs textPool j "id" scratch 13 && fdBytesEq textPool fragOff fragLen textPool scratch.[13] scratch.[14] then
@@ -1914,7 +1966,7 @@ let mdLinkHypergraph (nodes: int array) (attrs: int array) (textPool: int array)
 
 /// Parse Markdown bytes (`src.[0..srcLen-1]`) into the settled SoA document hypergraph.
 /// Returns `FD_OK` (0) on success, negative `FD_ERR_*` on overflow/depth limit.
-let mdParseBytes (src: int array) (srcLen: int) (nodes: int array) (attrs: int array) (textPool: int array) (edges: int array) (meta: int array) : int =
+let mdParseBytes (src: int array) (srcLen: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (edges: MdEdgeSoA) (meta: int array) : int =
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     mdReset meta
@@ -1928,37 +1980,37 @@ let mdParseBytes (src: int array) (srcLen: int) (nodes: int array) (attrs: int a
             mdLinkHypergraph nodes attrs textPool edges meta scratch
         meta.[3]
 
-let mdKind (nodes: int array) (id: int) : int =
-    if id >= 0 && id * MD_NODE_STRIDE < nodes.Length then nodes.[id * MD_NODE_STRIDE] else -1
+let mdKind (nodes: MdNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Core.Kind.Length then nodes.Core.Kind.[id] else -1
 
-let mdData0 (nodes: int array) (id: int) : int =
-    if id >= 0 && id * MD_NODE_STRIDE + 1 < nodes.Length then nodes.[id * MD_NODE_STRIDE + 1] else 0
+let mdData0 (nodes: MdNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Core.D0.Length then nodes.Core.D0.[id] else 0
 
-let mdData1 (nodes: int array) (id: int) : int =
-    if id >= 0 && id * MD_NODE_STRIDE + 2 < nodes.Length then nodes.[id * MD_NODE_STRIDE + 2] else 0
+let mdData1 (nodes: MdNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Core.D1.Length then nodes.Core.D1.[id] else 0
 
-let mdChildCount (nodes: int array) (id: int) : int =
-    if id >= 0 && id * MD_NODE_STRIDE + 8 < nodes.Length then nodes.[id * MD_NODE_STRIDE + 8] else 0
+let mdChildCount (nodes: MdNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Tree.ChildCnt.Length then nodes.Tree.ChildCnt.[id] else 0
 
-let mdChild (nodes: int array) (parentId: int) (idx: int) : int =
-    if parentId < 0 || idx < 0 || parentId * MD_NODE_STRIDE + 7 >= nodes.Length then -1
+let mdChild (nodes: MdNodeSoA) (parentId: int) (idx: int) : int =
+    if parentId < 0 || idx < 0 || parentId >= nodes.Tree.FirstChild.Length then -1
     else
-        let mutable cur = nodes.[parentId * MD_NODE_STRIDE + 7]
+        let mutable cur = nodes.Tree.FirstChild.[parentId]
         let mutable i = 0
         while cur >= 0 && i < idx do
-            cur <- if cur * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cur * MD_NODE_STRIDE + 9] else -1
+            cur <- if cur < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cur] else -1
             i <- i + 1
         cur
 
-let mdText (nodes: int array) (textPool: int array) (id: int) : string =
-    if id < 0 || id * MD_NODE_STRIDE + 2 >= nodes.Length then ""
-    else fdSliceToStr textPool nodes.[id * MD_NODE_STRIDE + 1] nodes.[id * MD_NODE_STRIDE + 2]
+let mdText (nodes: MdNodeSoA) (textPool: int array) (id: int) : string =
+    if id < 0 || id >= nodes.Core.D0.Length then ""
+    else fdSliceToStr textPool nodes.Core.D0.[id] nodes.Core.D1.[id]
 
-let mdAux (nodes: int array) (textPool: int array) (id: int) : string =
-    if id < 0 || id * MD_NODE_STRIDE + 4 >= nodes.Length then ""
-    else fdSliceToStr textPool nodes.[id * MD_NODE_STRIDE + 3] nodes.[id * MD_NODE_STRIDE + 4]
+let mdAux (nodes: MdNodeSoA) (textPool: int array) (id: int) : string =
+    if id < 0 || id >= nodes.Core.A0.Length then ""
+    else fdSliceToStr textPool nodes.Core.A0.[id] nodes.Core.A1.[id]
 
-let mdAttr (nodes: int array) (attrs: int array) (textPool: int array) (id: int) (attrName: string) : string =
+let mdAttr (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (id: int) (attrName: string) : string =
     let sp : int array = Array.zeroCreate 2
     if mdNodeAttrSpan nodes attrs textPool id attrName sp 0 then
         fdSliceToStr textPool sp.[0] sp.[1]
@@ -1967,15 +2019,14 @@ let mdAttr (nodes: int array) (attrs: int array) (textPool: int array) (id: int)
 let mdEdgeCount (meta: int array) : int =
     if meta.Length >= 7 then meta.[6] else 0
 
-let mdFindEdgeTarget (edges: int array) (meta: int array) (srcNodeId: int) (wantKind: int) : int =
+let mdFindEdgeTarget (edges: MdEdgeSoA) (meta: int array) (srcNodeId: int) (wantKind: int) : int =
     require (meta.Length >= 8)
     let ec = meta.[6]
     let mutable i = 0
     let mutable dst = -1
     while i < ec && dst < 0 do
-        let eo = i * MD_EDGE_STRIDE
-        if eo + 2 < edges.Length && edges.[eo + 1] = srcNodeId && (wantKind = 0 || edges.[eo] = wantKind) then
-            dst <- edges.[eo + 2]
+        if i < edges.Kind.Length && edges.Src.[i] = srcNodeId && (wantKind = 0 || edges.Kind.[i] = wantKind) then
+            dst <- edges.Dst.[i]
         i <- i + 1
     dst
 
@@ -2032,20 +2083,19 @@ let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (o
                 i <- i + 1
         pos.[0] <- op
 
-let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int array) (edges: int array) (meta: int array) (startId: int) (walkSiblings: bool) (out: int array) (rState: int array) (depth: int) : unit =
+let rec mdRenderNodeHtml (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (edges: MdEdgeSoA) (meta: int array) (startId: int) (walkSiblings: bool) (out: int array) (rState: int array) (depth: int) : unit =
     require (rState.Length >= 3 && meta.Length >= 8 && depth >= 0 && depth <= MD_MAX_DEPTH)
     decreases (MD_MAX_DEPTH - depth)
     if depth < MD_MAX_DEPTH then
         let mutable id = startId
         let mutable g = 0
-        while id >= 0 && g < 65536 && id * MD_NODE_STRIDE + 9 < nodes.Length do
-            let o = id * MD_NODE_STRIDE
-            let k = nodes.[o]
-            let d0 = nodes.[o + 1]
-            let d1 = nodes.[o + 2]
-            let a0 = nodes.[o + 3]
-            let a1 = nodes.[o + 4]
-            let firstCh = nodes.[o + 7]
+        while id >= 0 && g < 65536 && id < nodes.Core.Kind.Length && id < nodes.Tree.AttrCnt.Length do
+            let k = nodes.Core.Kind.[id]
+            let d0 = nodes.Core.D0.[id]
+            let d1 = nodes.Core.D1.[id]
+            let a0 = nodes.Core.A0.[id]
+            let a1 = nodes.Core.A1.[id]
+            let firstCh = nodes.Tree.FirstChild.[id]
             match k with
             | MD_DOCUMENT ->
                 mdRenderNodeHtml nodes attrs textPool edges meta firstCh true out rState (depth + 1)
@@ -2142,7 +2192,7 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                         fdEmitStr out rState "<tr>"
                         mdRenderNodeHtml nodes attrs textPool edges meta cur false out rState (depth + 1)
                         fdEmitStr out rState "</tr>\n"
-                    cur <- if cur * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cur * MD_NODE_STRIDE + 9] else -1
+                    cur <- if cur < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cur] else -1
                     tg <- tg + 1
                 if inBody then fdEmitStr out rState "</tbody>\n"
                 fdEmitStr out rState "</table>\n"
@@ -2174,14 +2224,14 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                 fdEmitStr out rState tag
                 fdEmitStr out rState " class=\"directive directive-"
                 mdEmitHtmlEscaped out rState textPool a0 a1 true
-                let aStart = nodes.[o + 5]
-                let aCnt = nodes.[o + 6]
+                let aStart = nodes.Core.FirstAttr.[id]
+                let aCnt = nodes.Tree.AttrCnt.[id]
                 let mutable ai = 0
                 while ai < aCnt do
-                    let ao = (aStart + ai) * MD_ATTR_STRIDE
-                    if ao + 3 < attrs.Length && fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] "class" then
+                    let idx = aStart + ai
+                    if idx >= 0 && idx < attrs.NameOff.Length && fdBytesEqStr textPool attrs.NameOff.[idx] attrs.NameLen.[idx] "class" then
                         fdEmitByte out rState 32
-                        mdEmitHtmlEscaped out rState textPool attrs.[ao + 2] attrs.[ao + 3] true
+                        mdEmitHtmlEscaped out rState textPool attrs.ValOff.[idx] attrs.ValLen.[idx] true
                     ai <- ai + 1
                 fdEmitByte out rState 34
                 if mdNodeAttrSpan nodes attrs textPool id "id" rState 1 then
@@ -2190,12 +2240,12 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                     fdEmitByte out rState 34
                 ai <- 0
                 while ai < aCnt do
-                    let ao = (aStart + ai) * MD_ATTR_STRIDE
-                    if ao + 3 < attrs.Length && not (fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] "class") && not (fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] "id") then
+                    let idx = aStart + ai
+                    if idx >= 0 && idx < attrs.NameOff.Length && not (fdBytesEqStr textPool attrs.NameOff.[idx] attrs.NameLen.[idx] "class") && not (fdBytesEqStr textPool attrs.NameOff.[idx] attrs.NameLen.[idx] "id") then
                         fdEmitStr out rState " data-"
-                        mdEmitHtmlEscaped out rState textPool attrs.[ao] attrs.[ao + 1] true
+                        mdEmitHtmlEscaped out rState textPool attrs.NameOff.[idx] attrs.NameLen.[idx] true
                         fdEmitStr out rState "=\""
-                        mdEmitHtmlEscaped out rState textPool attrs.[ao + 2] attrs.[ao + 3] true
+                        mdEmitHtmlEscaped out rState textPool attrs.ValOff.[idx] attrs.ValLen.[idx] true
                         fdEmitByte out rState 34
                     ai <- ai + 1
                 fdEmitByte out rState 62
@@ -2245,9 +2295,9 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                 let mutable hasTitle = mdNodeAttrSpan nodes attrs textPool id "title" rState 1
                 if k = MD_LINK_REF then
                     let defId = mdFindEdgeTarget edges meta id MD_EDGE_LINK_REF
-                    if defId >= 0 && defId * MD_NODE_STRIDE + 4 < nodes.Length then
-                        uOff <- nodes.[defId * MD_NODE_STRIDE + 3]
-                        uLen <- nodes.[defId * MD_NODE_STRIDE + 4]
+                    if defId >= 0 && defId < nodes.Core.A0.Length then
+                        uOff <- nodes.Core.A0.[defId]
+                        uLen <- nodes.Core.A1.[defId]
                         hasTitle <- mdNodeAttrSpan nodes attrs textPool defId "title" rState 1
                 fdEmitStr out rState "<a href=\""
                 mdEmitHtmlEscaped out rState textPool uOff uLen true
@@ -2264,14 +2314,14 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                 let mutable uLen = a1
                 if k = MD_IMAGE_REF then
                     let defId = mdFindEdgeTarget edges meta id MD_EDGE_LINK_REF
-                    if defId >= 0 && defId * MD_NODE_STRIDE + 4 < nodes.Length then
-                        uOff <- nodes.[defId * MD_NODE_STRIDE + 3]
-                        uLen <- nodes.[defId * MD_NODE_STRIDE + 4]
+                    if defId >= 0 && defId < nodes.Core.A0.Length then
+                        uOff <- nodes.Core.A0.[defId]
+                        uLen <- nodes.Core.A1.[defId]
                 fdEmitStr out rState "<img src=\""
                 mdEmitHtmlEscaped out rState textPool uOff uLen true
                 fdEmitStr out rState "\" alt=\""
-                if firstCh >= 0 && mdKind nodes firstCh = MD_TEXT then
-                    mdEmitHtmlEscaped out rState textPool nodes.[firstCh * MD_NODE_STRIDE + 1] nodes.[firstCh * MD_NODE_STRIDE + 2] true
+                if firstCh >= 0 && firstCh < nodes.Core.D0.Length && mdKind nodes firstCh = MD_TEXT then
+                    mdEmitHtmlEscaped out rState textPool nodes.Core.D0.[firstCh] nodes.Core.D1.[firstCh] true
                 fdEmitStr out rState "\" />"
             | MD_AUTOLINK ->
                 fdEmitStr out rState "<a href=\""
@@ -2290,34 +2340,33 @@ let rec mdRenderNodeHtml (nodes: int array) (attrs: int array) (textPool: int ar
                 mdEmitHtmlEscaped out rState textPool d0 d1 false
                 fdEmitStr out rState "</a></sup>"
             | _ -> ()
-            if walkSiblings then id <- nodes.[o + 9] else id <- -1
+            if walkSiblings then id <- nodes.Tree.NextSib.[id] else id <- -1
             g <- g + 1
 
 /// Render settled Markdown hypergraph to HTML5 in `out.[0..len-1]`. Returns written byte count.
-let mdRenderHtml (nodes: int array) (attrs: int array) (textPool: int array) (edges: int array) (meta: int array) (rootId: int) (out: int array) : int =
+let mdRenderHtml (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (edges: MdEdgeSoA) (meta: int array) (rootId: int) (out: int array) : int =
     require (meta.Length >= 8)
     let rState : int array = Array.zeroCreate 3
     rState.[0] <- 0
     mdRenderNodeHtml nodes attrs textPool edges meta rootId false out rState 0
     rState.[0]
 
-let mdEmitAttrBlock (nodes: int array) (attrs: int array) (textPool: int array) (id: int) (out: int array) (pos: int array) : unit =
+let mdEmitAttrBlock (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (id: int) (out: int array) (pos: int array) : unit =
     require (pos.Length >= 1)
-    if id >= 0 && id * MD_NODE_STRIDE + 6 < nodes.Length then
-        let o = id * MD_NODE_STRIDE
-        let aStart = nodes.[o + 5]
-        let aCnt = nodes.[o + 6]
+    if id >= 0 && id < nodes.Core.FirstAttr.Length && id < nodes.Tree.AttrCnt.Length then
+        let aStart = nodes.Core.FirstAttr.[id]
+        let aCnt = nodes.Tree.AttrCnt.[id]
         if aStart >= 0 && aCnt > 0 then
             fdEmitByte out pos 123
             let mutable i = 0
             while i < aCnt do
-                let ao = (aStart + i) * MD_ATTR_STRIDE
-                if ao + 3 < attrs.Length then
+                let idx = aStart + i
+                if idx >= 0 && idx < attrs.NameOff.Length then
                     if i > 0 then fdEmitByte out pos 32
-                    let ko = attrs.[ao]
-                    let kl = attrs.[ao + 1]
-                    let vo = attrs.[ao + 2]
-                    let vl = attrs.[ao + 3]
+                    let ko = attrs.NameOff.[idx]
+                    let kl = attrs.NameLen.[idx]
+                    let vo = attrs.ValOff.[idx]
+                    let vl = attrs.ValLen.[idx]
                     if fdBytesEqStr textPool ko kl "id" then
                         fdEmitByte out pos 35
                         fdEmitSlice out pos textPool vo vl
@@ -2332,20 +2381,19 @@ let mdEmitAttrBlock (nodes: int array) (attrs: int array) (textPool: int array) 
                 i <- i + 1
             fdEmitByte out pos 125
 
-let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int array) (startId: int) (walkSiblings: bool) (out: int array) (sState: int array) (depth: int) : unit =
+let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (startId: int) (walkSiblings: bool) (out: int array) (sState: int array) (depth: int) : unit =
     require (sState.Length >= 3 && depth >= 0 && depth <= MD_MAX_DEPTH)
     decreases (MD_MAX_DEPTH - depth)
     if depth < MD_MAX_DEPTH then
         let mutable id = startId
         let mutable g = 0
-        while id >= 0 && g < 65536 && id * MD_NODE_STRIDE + 9 < nodes.Length do
-            let o = id * MD_NODE_STRIDE
-            let k = nodes.[o]
-            let d0 = nodes.[o + 1]
-            let d1 = nodes.[o + 2]
-            let a0 = nodes.[o + 3]
-            let a1 = nodes.[o + 4]
-            let firstCh = nodes.[o + 7]
+        while id >= 0 && g < 65536 && id < nodes.Core.Kind.Length && id < nodes.Tree.AttrCnt.Length do
+            let k = nodes.Core.Kind.[id]
+            let d0 = nodes.Core.D0.[id]
+            let d1 = nodes.Core.D1.[id]
+            let a0 = nodes.Core.A0.[id]
+            let a1 = nodes.Core.A1.[id]
+            let firstCh = nodes.Tree.FirstChild.[id]
             match k with
             | MD_DOCUMENT ->
                 mdSerializeNode nodes attrs textPool firstCh true out sState (depth + 1)
@@ -2363,7 +2411,7 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                 while i < lvl do fdEmitByte out sState 35; i <- i + 1
                 fdEmitByte out sState 32
                 mdSerializeNode nodes attrs textPool firstCh true out sState (depth + 1)
-                if nodes.[o + 6] > 0 then
+                if nodes.Tree.AttrCnt.[id] > 0 then
                     fdEmitByte out sState 32
                     mdEmitAttrBlock nodes attrs textPool id out sState
                 fdEmitStr out sState "\n\n"
@@ -2445,7 +2493,7 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                     else
                         fdEmitStr out sState "- "
                     mdSerializeNode nodes attrs textPool cur false out sState (depth + 1)
-                    cur <- if cur * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cur * MD_NODE_STRIDE + 9] else -1
+                    cur <- if cur < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cur] else -1
                     lg <- lg + 1
                 fdEmitByte out sState 10
             | MD_LIST_ITEM ->
@@ -2454,12 +2502,12 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                 let mutable cur = firstCh
                 let mutable idx = 0
                 while cur >= 0 && idx < 65536 do
-                    if mdKind nodes cur = MD_PARAGRAPH && idx = 0 then
-                        mdSerializeNode nodes attrs textPool nodes.[cur * MD_NODE_STRIDE + 7] true out sState (depth + 1)
+                    if mdKind nodes cur = MD_PARAGRAPH && idx = 0 && cur < nodes.Tree.FirstChild.Length then
+                        mdSerializeNode nodes attrs textPool nodes.Tree.FirstChild.[cur] true out sState (depth + 1)
                         fdEmitByte out sState 10
                     else
                         mdSerializeNode nodes attrs textPool cur false out sState (depth + 1)
-                    cur <- if cur * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cur * MD_NODE_STRIDE + 9] else -1
+                    cur <- if cur < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cur] else -1
                     idx <- idx + 1
             | MD_TABLE ->
                 let mutable cur = firstCh
@@ -2467,9 +2515,9 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                 while cur >= 0 && tg < 65536 do
                     let ck = mdKind nodes cur
                     mdSerializeNode nodes attrs textPool cur false out sState (depth + 1)
-                    if ck = MD_TABLE_HEAD then
+                    if ck = MD_TABLE_HEAD && cur < nodes.Tree.FirstChild.Length then
                         fdEmitByte out sState 124
-                        let mutable cell = nodes.[cur * MD_NODE_STRIDE + 7]
+                        let mutable cell = nodes.Tree.FirstChild.[cur]
                         let mutable cg = 0
                         while cell >= 0 && cg < 65536 do
                             let al = mdData0 nodes cell
@@ -2477,10 +2525,10 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                             elif al = MD_ALIGN_CENTER then fdEmitStr out sState " :---: |"
                             elif al = MD_ALIGN_RIGHT then fdEmitStr out sState " ---: |"
                             else fdEmitStr out sState " --- |"
-                            cell <- if cell * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cell * MD_NODE_STRIDE + 9] else -1
+                            cell <- if cell < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cell] else -1
                             cg <- cg + 1
                         fdEmitByte out sState 10
-                    cur <- if cur * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cur * MD_NODE_STRIDE + 9] else -1
+                    cur <- if cur < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cur] else -1
                     tg <- tg + 1
                 fdEmitByte out sState 10
             | MD_TABLE_HEAD | MD_TABLE_ROW ->
@@ -2491,7 +2539,7 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                     fdEmitByte out sState 32
                     mdSerializeNode nodes attrs textPool cell false out sState (depth + 1)
                     fdEmitStr out sState " |"
-                    cell <- if cell * MD_NODE_STRIDE + 9 < nodes.Length then nodes.[cell * MD_NODE_STRIDE + 9] else -1
+                    cell <- if cell < nodes.Tree.NextSib.Length then nodes.Tree.NextSib.[cell] else -1
                     cg <- cg + 1
                 fdEmitByte out sState 10
             | MD_TABLE_CELL ->
@@ -2522,11 +2570,11 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                 while ci < colons do fdEmitByte out sState 58; ci <- ci + 1
                 fdEmitSlice out sState textPool a0 a1
                 let mutable bodyStartChild = firstCh
-                if firstCh >= 0 && mdKind nodes firstCh = MD_DIRECTIVE_LABEL then
+                if firstCh >= 0 && firstCh < nodes.Tree.FirstChild.Length && mdKind nodes firstCh = MD_DIRECTIVE_LABEL then
                     fdEmitByte out sState 91
-                    mdSerializeNode nodes attrs textPool nodes.[firstCh * MD_NODE_STRIDE + 7] true out sState (depth + 1)
+                    mdSerializeNode nodes attrs textPool nodes.Tree.FirstChild.[firstCh] true out sState (depth + 1)
                     fdEmitByte out sState 93
-                    bodyStartChild <- nodes.[firstCh * MD_NODE_STRIDE + 9]
+                    bodyStartChild <- nodes.Tree.NextSib.[firstCh]
                 mdEmitAttrBlock nodes attrs textPool id out sState
                 fdEmitByte out sState 10
                 mdSerializeNode nodes attrs textPool bodyStartChild true out sState (depth + 1)
@@ -2536,9 +2584,9 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
             | MD_DIRECTIVE_LEAF ->
                 fdEmitStr out sState "::"
                 fdEmitSlice out sState textPool a0 a1
-                if firstCh >= 0 && mdKind nodes firstCh = MD_DIRECTIVE_LABEL then
+                if firstCh >= 0 && firstCh < nodes.Tree.FirstChild.Length && mdKind nodes firstCh = MD_DIRECTIVE_LABEL then
                     fdEmitByte out sState 91
-                    mdSerializeNode nodes attrs textPool nodes.[firstCh * MD_NODE_STRIDE + 7] true out sState (depth + 1)
+                    mdSerializeNode nodes attrs textPool nodes.Tree.FirstChild.[firstCh] true out sState (depth + 1)
                     fdEmitByte out sState 93
                 mdEmitAttrBlock nodes attrs textPool id out sState
                 fdEmitStr out sState "\n\n"
@@ -2612,12 +2660,12 @@ let rec mdSerializeNode (nodes: int array) (attrs: int array) (textPool: int arr
                 fdEmitSlice out sState textPool d0 d1
                 fdEmitByte out sState 93
             | _ -> ()
-            if walkSiblings then id <- nodes.[o + 9] else id <- -1
+            if walkSiblings then id <- nodes.Tree.NextSib.[id] else id <- -1
             g <- g + 1
 
 /// Serialize settled Markdown hypergraph back to canonical Markdown in `out.[0..len-1]`.
 /// Returns written byte count.
-let mdSerializeMarkdown (nodes: int array) (attrs: int array) (textPool: int array) (rootId: int) (out: int array) : int =
+let mdSerializeMarkdown (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (rootId: int) (out: int array) : int =
     let sState : int array = Array.zeroCreate 3
     sState.[0] <- 0
     mdSerializeNode nodes attrs textPool rootId false out sState 0

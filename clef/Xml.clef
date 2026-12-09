@@ -6,17 +6,11 @@ open Fidelity.Data.SpanScanner
 // - Elements, attributes, text with entity decoding (`&amp;`, `&lt;`, `&gt;`,
 //   `&quot;`, `&apos;`, `&#N;`, `&#xH;`), `<![CDATA[...]]>`, `<!-- ... -->`,
 //   `<?xml ...?>`, self-closing `<tag/>`, strict closing-tag mismatch check.
-// - Flat SoA arena:
-//     nodes (stride 8):
-//       [+0] kind (XML_ELEMENT..XML_PI)
-//       [+1] nameOff (or textOff for TEXT/CDATA/COMMENT)
-//       [+2] nameLen (or textLen)
-//       [+3] firstAttrId (for ELEMENT, index into attrs stride 4; else -1)
-//       [+4] attrCount
-//       [+5] firstChildId (for ELEMENT; else -1)
-//       [+6] childCount
-//       [+7] nextSibling
-//     attrs (stride 4): [nameOff, nameLen, valOff, valLen]
+// - RFC 0007 Arena-backed StructOfArrays:
+//     XmlNodeSoA (8 CacheLine-aligned columns per node):
+//       Kind (XML_ELEMENT..XML_PI), NameOff, NameLen, FirstAttr, AttrCnt,
+//       FirstChild, ChildCnt, NextSib
+//     XmlAttrSoA (4 CacheLine-aligned columns): NameOff, NameLen, ValOff, ValLen
 //     meta: [0]=nodeCnt, [1]=attrCnt, [2]=textLen, [3]=errCode, [4]=errPos, [5]=rootId
 // =========================================================================
 
@@ -26,12 +20,50 @@ let [<Literal>] XML_CDATA = 2
 let [<Literal>] XML_COMMENT = 3
 let [<Literal>] XML_PI = 4
 
-let [<Literal>] XML_NODE_STRIDE = 8
-let [<Literal>] XML_ATTR_STRIDE = 4
+let [<Literal>] XML_NODE_COLS = 8
+let [<Literal>] XML_ATTR_COLS = 4
 let [<Literal>] XML_MAX_DEPTH = 64
 
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type XmlNodeSoA =
+    { Kind: View<int>
+      NameOff: View<int>
+      NameLen: View<int>
+      FirstAttr: View<int>
+      AttrCnt: View<int>
+      FirstChild: View<int>
+      ChildCnt: View<int>
+      NextSib: View<int> }
+
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type XmlAttrSoA =
+    { NameOff: View<int>
+      NameLen: View<int>
+      ValOff: View<int>
+      ValLen: View<int> }
+
+let xmlNodeSoaCreate (cap: int) : XmlNodeSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * XML_NODE_COLS + 16)
+    { Kind = Arena.alloc a n
+      NameOff = Arena.alloc a n
+      NameLen = Arena.alloc a n
+      FirstAttr = Arena.alloc a n
+      AttrCnt = Arena.alloc a n
+      FirstChild = Arena.alloc a n
+      ChildCnt = Arena.alloc a n
+      NextSib = Arena.alloc a n }
+
+let xmlAttrSoaCreate (cap: int) : XmlAttrSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * XML_ATTR_COLS + 16)
+    { NameOff = Arena.alloc a n
+      NameLen = Arena.alloc a n
+      ValOff = Arena.alloc a n
+      ValLen = Arena.alloc a n }
+
 prove xml_layout_sound =
-    ensure (XML_ELEMENT = 0 && XML_PI = 4 && XML_NODE_STRIDE = 8 && XML_ATTR_STRIDE = 4 && XML_MAX_DEPTH = 64)
+    ensure (XML_ELEMENT = 0 && XML_PI = 4 && XML_NODE_COLS = 8 && XML_ATTR_COLS = 4 && XML_MAX_DEPTH = 64)
 
 let xmlReset (meta: int array) : unit =
     require (meta.Length >= 8)
@@ -42,40 +74,39 @@ let xmlReset (meta: int array) : unit =
     meta.[4] <- 0
     meta.[5] <- -1
 
-let xmlAllocNode (nodes: int array) (meta: int array) (kind: int) (nOff: int) (nLen: int) : int =
+let xmlAllocNode (nodes: XmlNodeSoA) (meta: int array) (kind: int) (nOff: int) (nLen: int) : int =
     require (meta.Length >= 8)
+    ensure fun r -> r = -1 || (0 <= r && r < nodes.Kind.Length)
     let id = meta.[0]
-    let o = id * XML_NODE_STRIDE
-    if id >= 0 && o + XML_NODE_STRIDE <= nodes.Length then
-        nodes.[o] <- kind
-        nodes.[o + 1] <- nOff
-        nodes.[o + 2] <- nLen
-        nodes.[o + 3] <- -1
-        nodes.[o + 4] <- 0
-        nodes.[o + 5] <- -1
-        nodes.[o + 6] <- 0
-        nodes.[o + 7] <- -1
+    if id >= 0 && id < nodes.Kind.Length then
+        nodes.Kind.[id] <- kind
+        nodes.NameOff.[id] <- nOff
+        nodes.NameLen.[id] <- nLen
+        nodes.FirstAttr.[id] <- -1
+        nodes.AttrCnt.[id] <- 0
+        nodes.FirstChild.[id] <- -1
+        nodes.ChildCnt.[id] <- 0
+        nodes.NextSib.[id] <- -1
         meta.[0] <- id + 1
         id
     else
         meta.[3] <- FD_ERR_OVERFLOW
         -1
 
-let xmlAppendChild (nodes: int array) (parentId: int) (childId: int) : unit =
-    if parentId >= 0 && childId >= 0 && parentId * XML_NODE_STRIDE + 7 < nodes.Length && childId * XML_NODE_STRIDE + 7 < nodes.Length then
-        nodes.[childId * XML_NODE_STRIDE + 7] <- -1
-        let po = parentId * XML_NODE_STRIDE
-        let first = nodes.[po + 5]
-        if first < 0 then nodes.[po + 5] <- childId
+let xmlAppendChild (nodes: XmlNodeSoA) (parentId: int) (childId: int) : unit =
+    if parentId >= 0 && childId >= 0 && parentId < nodes.Kind.Length && childId < nodes.Kind.Length then
+        nodes.NextSib.[childId] <- -1
+        let first = nodes.FirstChild.[parentId]
+        if first < 0 then nodes.FirstChild.[parentId] <- childId
         else
             let mutable cur = first
             let mutable g = 0
-            while cur >= 0 && cur * XML_NODE_STRIDE + 7 < nodes.Length && nodes.[cur * XML_NODE_STRIDE + 7] >= 0 && g < 65536 do
-                cur <- nodes.[cur * XML_NODE_STRIDE + 7]
+            while cur >= 0 && cur < nodes.NextSib.Length && nodes.NextSib.[cur] >= 0 && g < 65536 do
+                cur <- nodes.NextSib.[cur]
                 g <- g + 1
-            if cur >= 0 && cur * XML_NODE_STRIDE + 7 < nodes.Length then
-                nodes.[cur * XML_NODE_STRIDE + 7] <- childId
-        nodes.[po + 6] <- nodes.[po + 6] + 1
+            if cur >= 0 && cur < nodes.NextSib.Length then
+                nodes.NextSib.[cur] <- childId
+        nodes.ChildCnt.[parentId] <- nodes.ChildCnt.[parentId] + 1
 
 /// Decode XML entities in `src.[s..e)` into `textPool`, writing `(off, len)` to `scratch.[1..2]`.
 /// Fast path: SIMD scan for `&` (38) — when absent, bulk `Array.blit` with zero allocations!
@@ -143,7 +174,7 @@ let xmlDecodeEntitiesFast (src: int array) (s: int) (e: int) (textPool: int arra
 
 /// Parse a single `name="value"` XML attribute starting at `startPos`.
 /// Returns updated cursor `r` (`0 <= r && r <= srcLen`) on success, or `-1` on error.
-let xmlParseOneAttr (src: int array) (srcLen: int) (startPos: int) (attrs: int array) (textPool: int array) (meta: int array) (scratch: int array) : int =
+let xmlParseOneAttr (src: int array) (srcLen: int) (startPos: int) (attrs: XmlAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && 0 <= startPos && startPos <= srcLen)
     ensure fun r -> r = -1 || (0 <= r && r <= srcLen)
     let mutable p = startPos
@@ -176,11 +207,11 @@ let xmlParseOneAttr (src: int array) (srcLen: int) (startPos: int) (attrs: int a
                         let _ = xmlDecodeEntitiesFast src vStart vEnd textPool meta scratch
                         ()
                     let ai = meta.[1]
-                    if ai * XML_ATTR_STRIDE + 3 < attrs.Length then
-                        attrs.[ai * XML_ATTR_STRIDE] <- aOff
-                        attrs.[ai * XML_ATTR_STRIDE + 1] <- aLen
-                        attrs.[ai * XML_ATTR_STRIDE + 2] <- scratch.[1]
-                        attrs.[ai * XML_ATTR_STRIDE + 3] <- scratch.[2]
+                    if ai >= 0 && ai < attrs.NameOff.Length then
+                        attrs.NameOff.[ai] <- aOff
+                        attrs.NameLen.[ai] <- aLen
+                        attrs.ValOff.[ai] <- scratch.[1]
+                        attrs.ValLen.[ai] <- scratch.[2]
                         meta.[1] <- ai + 1
                         let nextP = vEndRaw + 1
                         if 0 <= nextP && nextP <= srcLen then nextP else srcLen
@@ -189,7 +220,7 @@ let xmlParseOneAttr (src: int array) (srcLen: int) (startPos: int) (attrs: int a
 
 /// Parse attributes & closing `>` or `/>` of an XML opening tag.
 /// Returns: `0` = error, `1` = normal `>`, `2` = self-closing `/>`. Writes `attrCnt` to `scratch.[3]`, updated `p` to `scratch.[0]`.
-let xmlParseOpenAttrs (src: int array) (srcLen: int) (scratch: int array) (attrs: int array) (textPool: int array) (meta: int array) : int =
+let xmlParseOpenAttrs (src: int array) (srcLen: int) (scratch: int array) (attrs: XmlAttrSoA) (textPool: int array) (meta: int array) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     ensure fun r -> r >= 0 && r <= 2
     let pInit = scratch.[0]
@@ -225,7 +256,7 @@ let xmlParseOpenAttrs (src: int array) (srcLen: int) (scratch: int array) (attrs
 
 /// Handle XML closing tag (`</name>`), comment (`<!--`), CDATA (`<![CDATA[`), or PI (`<?`) at `scratch.[0]`.
 /// Returns: `1` = closing tag matched, `2` = special node consumed, `0` = child element `<tag`, `-1` = error.
-let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (nodes: int array) (textPool: int array) (meta: int array) (elemId: int) (nOff: int) (nameLen: int) : int =
+let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (nodes: XmlNodeSoA) (textPool: int array) (meta: int array) (elemId: int) (nOff: int) (nameLen: int) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let mutable p = scratch.[0]
     if p + 1 < srcLen && src.[p + 1] = 47 then
@@ -289,7 +320,7 @@ let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (no
     else
         0
 
-let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nodes: XmlNodeSoA) (attrs: XmlAttrSoA) (textPool: int array) (meta: int array) (depth: int) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= XML_MAX_DEPTH)
     decreases (XML_MAX_DEPTH - depth)
     if depth >= XML_MAX_DEPTH then
@@ -323,8 +354,8 @@ let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nod
                     if hdrRes = 0 then -1
                     else
                         if attrCnt > 0 then
-                            nodes.[elemId * XML_NODE_STRIDE + 3] <- firstAttr
-                            nodes.[elemId * XML_NODE_STRIDE + 4] <- attrCnt
+                            nodes.FirstAttr.[elemId] <- firstAttr
+                            nodes.AttrCnt.[elemId] <- attrCnt
                         if hdrRes = 2 then elemId
                         else
                             let mutable ok = true
@@ -357,7 +388,7 @@ let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nod
                                 if meta.[3] = FD_OK then meta.[3] <- FD_ERR_EOF
                                 -1
 
-let xmlParseBytes (src: int array) (srcLen: int) (nodes: int array) (attrs: int array) (textPool: int array) (meta: int array) : int =
+let xmlParseBytes (src: int array) (srcLen: int) (nodes: XmlNodeSoA) (attrs: XmlAttrSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     xmlReset meta
@@ -386,22 +417,22 @@ let xmlParseBytes (src: int array) (srcLen: int) (nodes: int array) (attrs: int 
         meta.[5] <- rootId
         FD_OK
 
-let xmlChildCount (nodes: int array) (elemId: int) : int =
-    if elemId >= 0 && elemId * XML_NODE_STRIDE + 6 < nodes.Length && nodes.[elemId * XML_NODE_STRIDE] = XML_ELEMENT then
-        nodes.[elemId * XML_NODE_STRIDE + 6]
+let xmlChildCount (nodes: XmlNodeSoA) (elemId: int) : int =
+    if elemId >= 0 && elemId < nodes.Kind.Length && nodes.Kind.[elemId] = XML_ELEMENT then
+        nodes.ChildCnt.[elemId]
     else 0
 
-let xmlAttr (nodes: int array) (attrs: int array) (textPool: int array) (elemId: int) (attrName: string) : string =
-    if elemId < 0 || elemId * XML_NODE_STRIDE + 4 >= nodes.Length || nodes.[elemId * XML_NODE_STRIDE] <> XML_ELEMENT then ""
+let xmlAttr (nodes: XmlNodeSoA) (attrs: XmlAttrSoA) (textPool: int array) (elemId: int) (attrName: string) : string =
+    if elemId < 0 || elemId >= nodes.Kind.Length || nodes.Kind.[elemId] <> XML_ELEMENT then ""
     else
-        let aStart = nodes.[elemId * XML_NODE_STRIDE + 3]
-        let aCnt = nodes.[elemId * XML_NODE_STRIDE + 4]
+        let aStart = nodes.FirstAttr.[elemId]
+        let aCnt = nodes.AttrCnt.[elemId]
         let mutable found = ""
         let mutable i = 0
         while i < aCnt && found.Length = 0 do
-            let ao = (aStart + i) * XML_ATTR_STRIDE
-            if ao + 3 < attrs.Length && fdBytesEqStr textPool attrs.[ao] attrs.[ao + 1] attrName then
-                found <- fdSliceToStr textPool attrs.[ao + 2] attrs.[ao + 3]
+            let ai = aStart + i
+            if ai >= 0 && ai < attrs.NameOff.Length && fdBytesEqStr textPool attrs.NameOff.[ai] attrs.NameLen.[ai] attrName then
+                found <- fdSliceToStr textPool attrs.ValOff.[ai] attrs.ValLen.[ai]
             i <- i + 1
         found
 
@@ -430,38 +461,37 @@ let xmlEmitEscaped (out: int array) (pos: int array) (textPool: int array) (off:
                     else fdEmitByte out pos b
                     p <- p + 1
 
-let rec xmlSerializeNode (nodes: int array) (attrs: int array) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
+let rec xmlSerializeNode (nodes: XmlNodeSoA) (attrs: XmlAttrSoA) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
     require (pos.Length >= 1 && depth >= 0 && depth <= XML_MAX_DEPTH)
     decreases (XML_MAX_DEPTH - depth)
-    if id >= 0 && depth < XML_MAX_DEPTH && id * XML_NODE_STRIDE + 7 < nodes.Length then
-        let o = id * XML_NODE_STRIDE
-        let k = nodes.[o]
+    if id >= 0 && depth < XML_MAX_DEPTH && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
         if k = XML_TEXT then
-            xmlEmitEscaped out pos textPool nodes.[o + 1] nodes.[o + 2] false
+            xmlEmitEscaped out pos textPool nodes.NameOff.[id] nodes.NameLen.[id] false
         elif k = XML_CDATA then
             fdEmitStr out pos "<![CDATA["
-            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitSlice out pos textPool nodes.NameOff.[id] nodes.NameLen.[id]
             fdEmitStr out pos "]]>"
         elif k = XML_COMMENT then
             fdEmitStr out pos "<!--"
-            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitSlice out pos textPool nodes.NameOff.[id] nodes.NameLen.[id]
             fdEmitStr out pos "-->"
         elif k = XML_ELEMENT then
             fdEmitByte out pos 60
-            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
-            let aStart = nodes.[o + 3]
-            let aCnt = nodes.[o + 4]
+            fdEmitSlice out pos textPool nodes.NameOff.[id] nodes.NameLen.[id]
+            let aStart = nodes.FirstAttr.[id]
+            let aCnt = nodes.AttrCnt.[id]
             let mutable ai = 0
             while ai < aCnt do
-                let ao = (aStart + ai) * XML_ATTR_STRIDE
-                if ao + 3 < attrs.Length then
+                let idx = aStart + ai
+                if idx >= 0 && idx < attrs.NameOff.Length then
                     fdEmitByte out pos 32
-                    fdEmitSlice out pos textPool attrs.[ao] attrs.[ao + 1]
+                    fdEmitSlice out pos textPool attrs.NameOff.[idx] attrs.NameLen.[idx]
                     fdEmitStr out pos "=\""
-                    xmlEmitEscaped out pos textPool attrs.[ao + 2] attrs.[ao + 3] true
+                    xmlEmitEscaped out pos textPool attrs.ValOff.[idx] attrs.ValLen.[idx] true
                     fdEmitByte out pos 34
                 ai <- ai + 1
-            let firstCh = nodes.[o + 5]
+            let firstCh = nodes.FirstChild.[id]
             if firstCh < 0 then
                 fdEmitStr out pos "/>"
             else
@@ -470,13 +500,13 @@ let rec xmlSerializeNode (nodes: int array) (attrs: int array) (textPool: int ar
                 let mutable g = 0
                 while cur >= 0 && g < 65536 do
                     xmlSerializeNode nodes attrs textPool cur out pos (depth + 1)
-                    cur <- if cur * XML_NODE_STRIDE + 7 < nodes.Length then nodes.[cur * XML_NODE_STRIDE + 7] else -1
+                    cur <- if cur < nodes.NextSib.Length then nodes.NextSib.[cur] else -1
                     g <- g + 1
                 fdEmitStr out pos "</"
-                fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+                fdEmitSlice out pos textPool nodes.NameOff.[id] nodes.NameLen.[id]
                 fdEmitByte out pos 62
 
-let xmlSerialize (nodes: int array) (attrs: int array) (textPool: int array) (rootId: int) (out: int array) : int =
+let xmlSerialize (nodes: XmlNodeSoA) (attrs: XmlAttrSoA) (textPool: int array) (rootId: int) (out: int array) : int =
     let pos : int array = Array.zeroCreate 1
     pos.[0] <- 0
     xmlSerializeNode nodes attrs textPool rootId out pos 0

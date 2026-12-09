@@ -15,7 +15,7 @@ let checkCond (passed: int array) (failed: int array) (cond: bool) (label: strin
         Console.ewriteln (String.concat2 "[FAIL] " label)
 
 let runJsonTests (passed: int array) (failed: int array) : unit =
-    let nodes : int array = Array.zeroCreate (2048 * JSON_NODE_STRIDE)
+    let nodes = jsonNodeSoaCreate 2048
     let textPool : int array = Array.zeroCreate 32768
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 32768
@@ -60,7 +60,7 @@ let runJsonTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (jsonParseBytes (fdStrToBytes neg6) neg6.Length nodes textPool meta <> FD_OK) "json: reject malformed exponent"
 
 let runTomlTests (passed: int array) (failed: int array) : unit =
-    let nodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+    let nodes = tomlNodeSoaCreate 2048
     let textPool : int array = Array.zeroCreate 32768
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 32768
@@ -113,8 +113,8 @@ let runTomlTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool fPhg "path") = "a" && tomlAsString nodes textPool (tomlTableFindStr nodes textPool fMlir "path") = "b") "toml: fidproj resolves both Fidelity.PHG and Fidelity.PHG.Mlir"
 
 let runCsvTests (passed: int array) (failed: int array) : unit =
-    let rows : int array = Array.zeroCreate 512
-    let fields : int array = Array.zeroCreate 4096
+    let rows = csvRowSoaCreate 256
+    let fields = csvFldSoaCreate 2048
     let textPool : int array = Array.zeroCreate 16384
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 16384
@@ -129,7 +129,7 @@ let runCsvTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (rcRt = FD_OK && csvFieldByHeader rows fields textPool meta 0 "note" = "self-hosted, \"pure\"") "csv: round-trip exact"
 
 let runYamlTests (passed: int array) (failed: int array) : unit =
-    let nodes : int array = Array.zeroCreate (1024 * YAML_NODE_STRIDE)
+    let nodes = yamlNodeSoaCreate 1024
     let textPool : int array = Array.zeroCreate 16384
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 16384
@@ -150,8 +150,8 @@ let runYamlTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (rcRt = FD_OK && yamlCount nodes meta.[4] = 4) "yaml: round-trip"
 
 let runXmlTests (passed: int array) (failed: int array) : unit =
-    let nodes : int array = Array.zeroCreate (1024 * XML_NODE_STRIDE)
-    let attrs : int array = Array.zeroCreate (1024 * XML_ATTR_STRIDE)
+    let nodes = xmlNodeSoaCreate 1024
+    let attrs = xmlAttrSoaCreate 1024
     let textPool : int array = Array.zeroCreate 16384
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 16384
@@ -187,10 +187,10 @@ let strContains (haystack: string) (needle: string) : bool =
         found
 
 let runMarkdownTests (passed: int array) (failed: int array) : unit =
-    let nodes : int array = Array.zeroCreate (2048 * MD_NODE_STRIDE)
-    let attrs : int array = Array.zeroCreate (1024 * MD_ATTR_STRIDE)
+    let nodes = mdNodeSoaCreate 2048
+    let attrs = mdAttrSoaCreate 1024
     let textPool : int array = Array.zeroCreate 65536
-    let edges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
+    let edges = mdEdgeSoaCreate 512
     let meta : int array = Array.zeroCreate 12
     let outBuf : int array = Array.zeroCreate 65536
 
@@ -203,7 +203,7 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     let fm1 = mdChild nodes r1 0
     checkCond passed failed (mdKind nodes fm1 = MD_FRONTMATTER && mdAux nodes textPool fm1 = "yaml") "md: yaml frontmatter detected"
     // Compose extracted YAML frontmatter directly into Fidelity.Data.Yaml!
-    let yNodes : int array = Array.zeroCreate (128 * YAML_NODE_STRIDE)
+    let yNodes = yamlNodeSoaCreate 128
     let yPool : int array = Array.zeroCreate 4096
     let yMeta : int array = Array.zeroCreate 8
     let fmText = mdText nodes textPool fm1
@@ -227,7 +227,7 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (rcT = FD_OK && mdChildCount nodes meta.[5] = 2) "md: TOML frontmatter + thematic break"
     let fmT = mdChild nodes meta.[5] 0
     checkCond passed failed (mdKind nodes fmT = MD_FRONTMATTER && mdAux nodes textPool fmT = "toml") "md: toml frontmatter tag"
-    let tNodes : int array = Array.zeroCreate (128 * TOML_NODE_STRIDE)
+    let tNodes = tomlNodeSoaCreate 128
     let tPool : int array = Array.zeroCreate 4096
     let tMeta : int array = Array.zeroCreate 8
     let tStr = mdText nodes textPool fmT
@@ -340,16 +340,16 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     // 8. Canonical Markdown Round-Trip (mdSerializeMarkdown -> mdParseBytes)
     let serLen = mdSerializeMarkdown nodes attrs textPool rH outBuf
     checkCond passed failed (serLen > 0) "md: canonical Markdown serialization non-empty"
-    let rtNodes : int array = Array.zeroCreate (2048 * MD_NODE_STRIDE)
-    let rtAttrs : int array = Array.zeroCreate (1024 * MD_ATTR_STRIDE)
+    let rtNodes = mdNodeSoaCreate 2048
+    let rtAttrs = mdAttrSoaCreate 1024
     let rtPool : int array = Array.zeroCreate 65536
-    let rtEdges : int array = Array.zeroCreate (512 * MD_EDGE_STRIDE)
+    let rtEdges = mdEdgeSoaCreate 512
     let rtMeta : int array = Array.zeroCreate 12
     let rcRt = mdParseBytes outBuf serLen rtNodes rtAttrs rtPool rtEdges rtMeta
     checkCond passed failed (rcRt = FD_OK && mdEdgeCount rtMeta = 5 && mdChildCount rtNodes rtMeta.[5] = mdChildCount nodes rH) "md: canonical round-trip preserves structure & all 5 hypergraph edges"
 
     // 9. Fail-closed arena overflow & depth limits
-    let tinyNodes : int array = Array.zeroCreate (2 * MD_NODE_STRIDE)
+    let tinyNodes = mdNodeSoaCreate 2
     let rcOvf = mdParseBytes (fdStrToBytes mdHyp) mdHyp.Length tinyNodes attrs textPool edges meta
     checkCond passed failed (rcOvf = FD_ERR_OVERFLOW) "md: fail-closed FD_ERR_OVERFLOW on undersized arena"
     let deepBq = "> > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > too deep\n"

@@ -6,14 +6,14 @@ open Fidelity.Data.SpanScanner
 // - Mappings, sequences, nested block structures (`- key: val` inline maps),
 //   flow sequences `[a, b]` & flow mappings `{k: v}`, quoted & plain scalars,
 //   comments, `~`/`null`, bool/int interpretation.
-// - Flat SoA arena:
-//     nodes (stride 6):
-//       [+0] kind (YAML_NULL..YAML_MAPPING)
-//       [+1] data0 (strOff / firstChildId)
-//       [+2] data1 (strLen / childCount)
-//       [+3] keyOff (for mapping entries, else -1)
-//       [+4] keyLen
-//       [+5] nextSibling
+// - RFC 0007 Arena-backed StructOfArrays:
+//     YamlNodeSoA (6 CacheLine-aligned columns per node):
+//       Kind (YAML_NULL..YAML_MAPPING)
+//       Data0 (strOff / firstChildId)
+//       Data1 (strLen / childCount)
+//       KeyOff (for mapping entries, else -1)
+//       KeyLen
+//       NextSib
 //     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
 // =========================================================================
 
@@ -22,11 +22,30 @@ let [<Literal>] YAML_SCALAR = 1
 let [<Literal>] YAML_SEQUENCE = 2
 let [<Literal>] YAML_MAPPING = 3
 
-let [<Literal>] YAML_NODE_STRIDE = 6
+let [<Literal>] YAML_NODE_COLS = 6
 let [<Literal>] YAML_MAX_DEPTH = 64
 
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type YamlNodeSoA =
+    { Kind: View<int>
+      Data0: View<int>
+      Data1: View<int>
+      KeyOff: View<int>
+      KeyLen: View<int>
+      NextSib: View<int> }
+
+let yamlNodeSoaCreate (cap: int) : YamlNodeSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * YAML_NODE_COLS + 16)
+    { Kind = Arena.alloc a n
+      Data0 = Arena.alloc a n
+      Data1 = Arena.alloc a n
+      KeyOff = Arena.alloc a n
+      KeyLen = Arena.alloc a n
+      NextSib = Arena.alloc a n }
+
 prove yaml_layout_sound =
-    ensure (YAML_NULL = 0 && YAML_MAPPING = 3 && YAML_NODE_STRIDE = 6 && YAML_MAX_DEPTH = 64)
+    ensure (YAML_NULL = 0 && YAML_MAPPING = 3 && YAML_NODE_COLS = 6 && YAML_MAX_DEPTH = 64)
 
 let yamlReset (meta: int array) : unit =
     require (meta.Length >= 8)
@@ -36,41 +55,39 @@ let yamlReset (meta: int array) : unit =
     meta.[3] <- 0
     meta.[4] <- -1
 
-let yamlAllocNode (nodes: int array) (meta: int array) (kind: int) (d0: int) (d1: int) : int =
+let yamlAllocNode (nodes: YamlNodeSoA) (meta: int array) (kind: int) (d0: int) (d1: int) : int =
     require (meta.Length >= 8)
+    ensure fun r -> r = -1 || (0 <= r && r < nodes.Kind.Length)
     let id = meta.[0]
-    let o = id * YAML_NODE_STRIDE
-    if id >= 0 && o + YAML_NODE_STRIDE <= nodes.Length then
-        nodes.[o] <- kind
-        nodes.[o + 1] <- d0
-        nodes.[o + 2] <- d1
-        nodes.[o + 3] <- -1
-        nodes.[o + 4] <- 0
-        nodes.[o + 5] <- -1
+    if id >= 0 && id < nodes.Kind.Length then
+        nodes.Kind.[id] <- kind
+        nodes.Data0.[id] <- d0
+        nodes.Data1.[id] <- d1
+        nodes.KeyOff.[id] <- -1
+        nodes.KeyLen.[id] <- 0
+        nodes.NextSib.[id] <- -1
         meta.[0] <- id + 1
         id
     else
         meta.[2] <- FD_ERR_OVERFLOW
         -1
 
-let yamlAppendChild (nodes: int array) (parentId: int) (childId: int) (kOff: int) (kLen: int) : unit =
-    if parentId >= 0 && childId >= 0 && parentId * YAML_NODE_STRIDE + 5 < nodes.Length && childId * YAML_NODE_STRIDE + 5 < nodes.Length then
-        let co = childId * YAML_NODE_STRIDE
-        nodes.[co + 3] <- kOff
-        nodes.[co + 4] <- kLen
-        nodes.[co + 5] <- -1
-        let po = parentId * YAML_NODE_STRIDE
-        let first = nodes.[po + 1]
-        if first < 0 then nodes.[po + 1] <- childId
+let yamlAppendChild (nodes: YamlNodeSoA) (parentId: int) (childId: int) (kOff: int) (kLen: int) : unit =
+    if parentId >= 0 && childId >= 0 && parentId < nodes.Kind.Length && childId < nodes.Kind.Length then
+        nodes.KeyOff.[childId] <- kOff
+        nodes.KeyLen.[childId] <- kLen
+        nodes.NextSib.[childId] <- -1
+        let first = nodes.Data0.[parentId]
+        if first < 0 then nodes.Data0.[parentId] <- childId
         else
             let mutable cur = first
             let mutable g = 0
-            while cur >= 0 && cur * YAML_NODE_STRIDE + 5 < nodes.Length && nodes.[cur * YAML_NODE_STRIDE + 5] >= 0 && g < 65536 do
-                cur <- nodes.[cur * YAML_NODE_STRIDE + 5]
+            while cur >= 0 && cur < nodes.NextSib.Length && nodes.NextSib.[cur] >= 0 && g < 65536 do
+                cur <- nodes.NextSib.[cur]
                 g <- g + 1
-            if cur >= 0 && cur * YAML_NODE_STRIDE + 5 < nodes.Length then
-                nodes.[cur * YAML_NODE_STRIDE + 5] <- childId
-        nodes.[po + 2] <- nodes.[po + 2] + 1
+            if cur >= 0 && cur < nodes.NextSib.Length then
+                nodes.NextSib.[cur] <- childId
+        nodes.Data1.[parentId] <- nodes.Data1.[parentId] + 1
 
 /// Skip blank lines and `#` comment lines; returns `(nextPos, indent)` in `outInfo.[0..1]`.
 let yamlSkipBlankAndComments (src: int array) (startPos: int) (srcLen: int) (outInfo: int array) : unit =
@@ -109,7 +126,7 @@ let yamlSkipBlankAndComments (src: int array) (startPos: int) (srcLen: int) (out
     outInfo.[1] <- indent
 
 /// Strip trailing comment (` #...`) and whitespace from a scalar slice `[s..e)` and store into `textPool`.
-let yamlMakeScalar (src: int array) (s0: int) (e0: int) (nodes: int array) (textPool: int array) (meta: int array) : int =
+let yamlMakeScalar (src: int array) (s0: int) (e0: int) (nodes: YamlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
     let mutable s = if s0 < 0 then 0 elif s0 <= src.Length then s0 else src.Length
     let mutable e = if e0 < s then s elif e0 <= src.Length then e0 else src.Length
@@ -217,7 +234,7 @@ let yamlFindMappingColon (src: int array) (s: int) (e: int) : int =
                 else i <- i + 1
     found
 
-let rec yamlParseFlow (src: int array) (s0: int) (e0: int) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+let rec yamlParseFlow (src: int array) (s0: int) (e0: int) (nodes: YamlNodeSoA) (textPool: int array) (meta: int array) (depth: int) : int =
     require (meta.Length >= 8 && depth >= 0 && depth <= YAML_MAX_DEPTH)
     decreases (YAML_MAX_DEPTH - depth)
     let mutable s = s0
@@ -309,17 +326,17 @@ let yamlAdvanceEol (src: int array) (lineEnd: int) (srcLen: int) : int =
     if afterLine >= 0 && afterLine < srcLen && afterLine < src.Length && src.[afterLine] = 10 then afterLine <- afterLine + 1
     afterLine
 
-let yamlMergeMapping (nodes: int array) (dstMap: int) (srcMap: int) : unit =
-    if dstMap >= 0 && srcMap >= 0 && srcMap * YAML_NODE_STRIDE < nodes.Length && nodes.[srcMap * YAML_NODE_STRIDE] = YAML_MAPPING then
-        let mutable rc = nodes.[srcMap * YAML_NODE_STRIDE + 1]
+let yamlMergeMapping (nodes: YamlNodeSoA) (dstMap: int) (srcMap: int) : unit =
+    if dstMap >= 0 && srcMap >= 0 && srcMap < nodes.Kind.Length && nodes.Kind.[srcMap] = YAML_MAPPING then
+        let mutable rc = nodes.Data0.[srcMap]
         let mutable guard = 0
-        while rc >= 0 && rc * YAML_NODE_STRIDE + 5 < nodes.Length && guard < 65536 do
-            let nxt = nodes.[rc * YAML_NODE_STRIDE + 5]
-            yamlAppendChild nodes dstMap rc nodes.[rc * YAML_NODE_STRIDE + 3] nodes.[rc * YAML_NODE_STRIDE + 4]
+        while rc >= 0 && rc < nodes.Kind.Length && guard < 65536 do
+            let nxt = nodes.NextSib.[rc]
+            yamlAppendChild nodes dstMap rc nodes.KeyOff.[rc] nodes.KeyLen.[rc]
             rc <- nxt
             guard <- guard + 1
 
-let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (info: int array) (kOut: int array) (minIndent: int) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (info: int array) (kOut: int array) (minIndent: int) (nodes: YamlNodeSoA) (textPool: int array) (meta: int array) (depth: int) : int =
     require (posRef.Length >= 1 && info.Length >= 2 && kOut.Length >= 2 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= YAML_MAX_DEPTH)
     decreases (YAML_MAX_DEPTH - depth)
     if depth >= YAML_MAX_DEPTH then
@@ -416,7 +433,7 @@ let rec yamlParseBlock (src: int array) (srcLen: int) (posRef: int array) (info:
                 posRef.[0] <- yamlAdvanceEol src lineEnd0 srcLen
                 yamlParseFlow src cPos lineEnd0 nodes textPool meta (depth + 1)
 
-let yamlParseBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: int array) (meta: int array) : int =
+let yamlParseBytes (src: int array) (srcLen: int) (nodes: YamlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     yamlReset meta
@@ -432,30 +449,29 @@ let yamlParseBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: 
         meta.[4] <- rootId
         meta.[2]
 
-let yamlCount (nodes: int array) (id: int) : int =
-    if id >= 0 && id * YAML_NODE_STRIDE + 2 < nodes.Length then
-        let k = nodes.[id * YAML_NODE_STRIDE]
-        if k = YAML_MAPPING || k = YAML_SEQUENCE then nodes.[id * YAML_NODE_STRIDE + 2] else 0
+let yamlCount (nodes: YamlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
+        if k = YAML_MAPPING || k = YAML_SEQUENCE then nodes.Data1.[id] else 0
     else 0
 
-let yamlProp (nodes: int array) (textPool: int array) (mapId: int) (key: string) : int =
-    if mapId < 0 || mapId * YAML_NODE_STRIDE + 2 >= nodes.Length || nodes.[mapId * YAML_NODE_STRIDE] <> YAML_MAPPING then -1
+let yamlProp (nodes: YamlNodeSoA) (textPool: int array) (mapId: int) (key: string) : int =
+    if mapId < 0 || mapId >= nodes.Kind.Length || nodes.Kind.[mapId] <> YAML_MAPPING then -1
     else
-        let mutable cur = nodes.[mapId * YAML_NODE_STRIDE + 1]
+        let mutable cur = nodes.Data0.[mapId]
         let mutable found = -1
         let mutable g = 0
         while cur >= 0 && found < 0 && g < 65536 do
-            let co = cur * YAML_NODE_STRIDE
-            if co + 5 < nodes.Length then
-                if fdBytesEqStr textPool nodes.[co + 3] nodes.[co + 4] key then found <- cur
-                else cur <- nodes.[co + 5]
+            if cur < nodes.Kind.Length then
+                if fdBytesEqStr textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur] key then found <- cur
+                else cur <- nodes.NextSib.[cur]
             else cur <- -1
             g <- g + 1
         found
 
-let yamlAsString (nodes: int array) (textPool: int array) (id: int) : string =
-    if id >= 0 && id * YAML_NODE_STRIDE + 2 < nodes.Length && nodes.[id * YAML_NODE_STRIDE] = YAML_SCALAR then
-        fdSliceToStr textPool nodes.[id * YAML_NODE_STRIDE + 1] nodes.[id * YAML_NODE_STRIDE + 2]
+let yamlAsString (nodes: YamlNodeSoA) (textPool: int array) (id: int) : string =
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = YAML_SCALAR then
+        fdSliceToStr textPool nodes.Data0.[id] nodes.Data1.[id]
     else ""
 
 let yamlEmitIndent (out: int array) (pos: int array) (indent: int) : unit =
@@ -465,55 +481,53 @@ let yamlEmitIndent (out: int array) (pos: int array) (indent: int) : unit =
         fdEmitByte out pos 32
         i <- i + 1
 
-let rec yamlSerializeNode (nodes: int array) (textPool: int array) (id: int) (indent: int) (out: int array) (pos: int array) (depth: int) : unit =
+let rec yamlSerializeNode (nodes: YamlNodeSoA) (textPool: int array) (id: int) (indent: int) (out: int array) (pos: int array) (depth: int) : unit =
     require (pos.Length >= 1 && depth >= 0 && depth <= YAML_MAX_DEPTH)
     decreases (YAML_MAX_DEPTH - depth)
-    if id >= 0 && depth < YAML_MAX_DEPTH && id * YAML_NODE_STRIDE + 5 < nodes.Length then
-        let o = id * YAML_NODE_STRIDE
-        let k = nodes.[o]
+    if id >= 0 && depth < YAML_MAX_DEPTH && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
         if k = YAML_NULL then fdEmitStr out pos "null"
         elif k = YAML_SCALAR then
-            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitSlice out pos textPool nodes.Data0.[id] nodes.Data1.[id]
         elif k = YAML_SEQUENCE then
-            let mutable cur = nodes.[o + 1]
+            let mutable cur = nodes.Data0.[id]
             let mutable first = true
             let mutable g = 0
             while cur >= 0 && g < 65536 do
                 if not first then fdEmitByte out pos 10
                 first <- false
                 yamlEmitIndent out pos indent
-                let ck = if cur * YAML_NODE_STRIDE < nodes.Length then nodes.[cur * YAML_NODE_STRIDE] else YAML_NULL
+                let ck = if cur < nodes.Kind.Length then nodes.Kind.[cur] else YAML_NULL
                 if ck = YAML_MAPPING || ck = YAML_SEQUENCE then
                     fdEmitStr out pos "-\n"
                     yamlSerializeNode nodes textPool cur (indent + 2) out pos (depth + 1)
                 else
                     fdEmitStr out pos "- "
                     yamlSerializeNode nodes textPool cur (indent + 2) out pos (depth + 1)
-                cur <- if cur * YAML_NODE_STRIDE + 5 < nodes.Length then nodes.[cur * YAML_NODE_STRIDE + 5] else -1
+                cur <- if cur < nodes.NextSib.Length then nodes.NextSib.[cur] else -1
                 g <- g + 1
         elif k = YAML_MAPPING then
-            let mutable cur = nodes.[o + 1]
+            let mutable cur = nodes.Data0.[id]
             let mutable first = true
             let mutable g = 0
             while cur >= 0 && g < 65536 do
-                let co = cur * YAML_NODE_STRIDE
-                if co + 5 < nodes.Length then
+                if cur < nodes.Kind.Length then
                     if not first then fdEmitByte out pos 10
                     first <- false
                     yamlEmitIndent out pos indent
-                    fdEmitSlice out pos textPool nodes.[co + 3] nodes.[co + 4]
-                    let ck = nodes.[co]
+                    fdEmitSlice out pos textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur]
+                    let ck = nodes.Kind.[cur]
                     if ck = YAML_MAPPING || ck = YAML_SEQUENCE then
                         fdEmitStr out pos ":\n"
                         yamlSerializeNode nodes textPool cur (indent + 2) out pos (depth + 1)
                     else
                         fdEmitStr out pos ": "
                         yamlSerializeNode nodes textPool cur (indent + 2) out pos (depth + 1)
-                    cur <- nodes.[co + 5]
+                    cur <- nodes.NextSib.[cur]
                 else cur <- -1
                 g <- g + 1
 
-let yamlSerialize (nodes: int array) (textPool: int array) (rootId: int) (out: int array) : int =
+let yamlSerialize (nodes: YamlNodeSoA) (textPool: int array) (rootId: int) (out: int array) : int =
     let pos : int array = Array.zeroCreate 1
     pos.[0] <- 0
     yamlSerializeNode nodes textPool rootId 0 out pos 0

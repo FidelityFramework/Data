@@ -9,16 +9,11 @@ open Fidelity.Data.SpanScanner
 // - Also supports `tomlParseBytesEx(..., allowFlatDepKeys)` for legacy `.fidproj`
 //   unquoted dotted dependency aliases (`Fidelity.PHG = { path = "..." }` alongside
 //   `Fidelity.PHG.Mlir = { path = "..." }`) while keeping strict TOML 1.0 default!
-// - Flat SoA arena:
-//     nodes (stride 8):
-//       [+0] kind (TOML_STRING..TOML_TABLE)
-//       [+1] data0 (strOff / intVal / rawOff / firstChildId)
-//       [+2] data1 (strLen / rawLen / childCount)
-//       [+3] keyOff (byte offset in textPool if table entry, else -1)
-//       [+4] keyLen
-//       [+5] nextSibling (next entry/element in parent, or -1)
-//       [+6] flags (bit 0 = sealed inline table, bit 1 = explicit [header], bit 2 = array-of-tables)
-//       [+7] aux (unused / reserved)
+// - RFC 0007 Arena-backed StructOfArrays:
+//     TomlNodeSoA (8 CacheLine-aligned columns per node):
+//       Kind (TOML_STRING..TOML_TABLE), Data0, Data1, KeyOff, KeyLen,
+//       NextSib, Flags, Aux
+//     TomlKeySegSoA (2 columns): Off, Len
 //     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
 // =========================================================================
 
@@ -34,14 +29,49 @@ let [<Literal>] TOML_ARRAY = 8
 let [<Literal>] TOML_INLINE_TABLE = 9
 let [<Literal>] TOML_TABLE = 10
 
-let [<Literal>] TOML_NODE_STRIDE = 8
+let [<Literal>] TOML_NODE_COLS = 8
+let [<Literal>] TOML_KEYSEG_COLS = 2
 let [<Literal>] TOML_MAX_DEPTH = 64
 let [<Literal>] TOML_FLAG_SEALED = 1
 let [<Literal>] TOML_FLAG_EXPLICIT = 2
 let [<Literal>] TOML_FLAG_AOT = 4
 
+[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+type TomlNodeSoA =
+    { Kind: View<int>
+      Data0: View<int>
+      Data1: View<int>
+      KeyOff: View<int>
+      KeyLen: View<int>
+      NextSib: View<int>
+      Flags: View<int>
+      Aux: View<int> }
+
+[<Struct; StructOfArrays(Layout = SoALayout.Natural)>]
+type TomlKeySegSoA =
+    { Off: View<int>
+      Len: View<int> }
+
+let tomlNodeSoaCreate (cap: int) : TomlNodeSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * TOML_NODE_COLS + 16)
+    { Kind = Arena.alloc a n
+      Data0 = Arena.alloc a n
+      Data1 = Arena.alloc a n
+      KeyOff = Arena.alloc a n
+      KeyLen = Arena.alloc a n
+      NextSib = Arena.alloc a n
+      Flags = Arena.alloc a n
+      Aux = Arena.alloc a n }
+
+let tomlKeySegSoaCreate (cap: int) : TomlKeySegSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * TOML_KEYSEG_COLS + 16)
+    { Off = Arena.alloc a n
+      Len = Arena.alloc a n }
+
 prove toml_layout_sound =
-    ensure (TOML_STRING = 0 && TOML_TABLE = 10 && TOML_NODE_STRIDE = 8 && TOML_FLAG_SEALED = 1 && TOML_FLAG_EXPLICIT = 2 && TOML_FLAG_AOT = 4)
+    ensure (TOML_STRING = 0 && TOML_TABLE = 10 && TOML_NODE_COLS = 8 && TOML_FLAG_SEALED = 1 && TOML_FLAG_EXPLICIT = 2 && TOML_FLAG_AOT = 4)
 
 let tomlReset (meta: int array) : unit =
     require (meta.Length >= 8)
@@ -51,19 +81,19 @@ let tomlReset (meta: int array) : unit =
     meta.[3] <- 0
     meta.[4] <- -1
 
-let tomlAllocNode (nodes: int array) (meta: int array) (kind: int) (d0: int) (d1: int) (flags: int) : int =
+let tomlAllocNode (nodes: TomlNodeSoA) (meta: int array) (kind: int) (d0: int) (d1: int) (flags: int) : int =
     require (meta.Length >= 8)
+    ensure fun r -> r = -1 || (0 <= r && r < nodes.Kind.Length)
     let id = meta.[0]
-    let o = id * TOML_NODE_STRIDE
-    if id >= 0 && o + TOML_NODE_STRIDE <= nodes.Length then
-        nodes.[o] <- kind
-        nodes.[o + 1] <- d0
-        nodes.[o + 2] <- d1
-        nodes.[o + 3] <- -1
-        nodes.[o + 4] <- 0
-        nodes.[o + 5] <- -1
-        nodes.[o + 6] <- flags
-        nodes.[o + 7] <- 0
+    if id >= 0 && id < nodes.Kind.Length then
+        nodes.Kind.[id] <- kind
+        nodes.Data0.[id] <- d0
+        nodes.Data1.[id] <- d1
+        nodes.KeyOff.[id] <- -1
+        nodes.KeyLen.[id] <- 0
+        nodes.NextSib.[id] <- -1
+        nodes.Flags.[id] <- flags
+        nodes.Aux.[id] <- 0
         meta.[0] <- id + 1
         id
     else
@@ -86,90 +116,85 @@ let tomlSkipWsComments (src: int array) (startPos: int) (srcLen: int) : int =
         else cont <- false
     if p < 0 then 0 elif p <= srcLen then p else srcLen
 
-let tomlTableFindEntry (nodes: int array) (textPool: int array) (tblId: int) (keyBuf: int array) (kOff: int) (kLen: int) : int =
-    if tblId < 0 || tblId * TOML_NODE_STRIDE + 2 >= nodes.Length then -1
+let tomlTableFindEntry (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (keyBuf: int array) (kOff: int) (kLen: int) : int =
+    if tblId < 0 || tblId >= nodes.Kind.Length then -1
     else
-        let tk = nodes.[tblId * TOML_NODE_STRIDE]
+        let tk = nodes.Kind.[tblId]
         if tk <> TOML_TABLE && tk <> TOML_INLINE_TABLE then -1
         else
-            let mutable cur = nodes.[tblId * TOML_NODE_STRIDE + 1]
+            let mutable cur = nodes.Data0.[tblId]
             let mutable found = -1
             let mutable guard = 0
             while cur >= 0 && found < 0 && guard < 65536 do
-                let co = cur * TOML_NODE_STRIDE
-                if co + 5 < nodes.Length then
-                    if fdBytesEq textPool nodes.[co + 3] nodes.[co + 4] keyBuf kOff kLen then
+                if cur < nodes.Kind.Length then
+                    if fdBytesEq textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur] keyBuf kOff kLen then
                         found <- cur
                     else
-                        cur <- nodes.[co + 5]
+                        cur <- nodes.NextSib.[cur]
                 else cur <- -1
                 guard <- guard + 1
             found
 
-let tomlTableFindStr (nodes: int array) (textPool: int array) (tblId: int) (key: string) : int =
-    if tblId < 0 || tblId * TOML_NODE_STRIDE + 2 >= nodes.Length then -1
+let tomlTableFindStr (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (key: string) : int =
+    if tblId < 0 || tblId >= nodes.Kind.Length then -1
     else
-        let tk = nodes.[tblId * TOML_NODE_STRIDE]
+        let tk = nodes.Kind.[tblId]
         if tk <> TOML_TABLE && tk <> TOML_INLINE_TABLE then -1
         else
-            let mutable cur = nodes.[tblId * TOML_NODE_STRIDE + 1]
+            let mutable cur = nodes.Data0.[tblId]
             let mutable found = -1
             let mutable guard = 0
             while cur >= 0 && found < 0 && guard < 65536 do
-                let co = cur * TOML_NODE_STRIDE
-                if co + 5 < nodes.Length then
-                    if fdBytesEqStr textPool nodes.[co + 3] nodes.[co + 4] key then
+                if cur < nodes.Kind.Length then
+                    if fdBytesEqStr textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur] key then
                         found <- cur
                     else
-                        cur <- nodes.[co + 5]
+                        cur <- nodes.NextSib.[cur]
                 else cur <- -1
                 guard <- guard + 1
             found
 
-let tomlTableAppend (nodes: int array) (tblId: int) (childId: int) (kOff: int) (kLen: int) : unit =
-    if tblId >= 0 && childId >= 0 && tblId * TOML_NODE_STRIDE + 5 < nodes.Length && childId * TOML_NODE_STRIDE + 5 < nodes.Length then
-        let co = childId * TOML_NODE_STRIDE
-        nodes.[co + 3] <- kOff
-        nodes.[co + 4] <- kLen
-        nodes.[co + 5] <- -1
-        let toff = tblId * TOML_NODE_STRIDE
-        let first = nodes.[toff + 1]
+let tomlTableAppend (nodes: TomlNodeSoA) (tblId: int) (childId: int) (kOff: int) (kLen: int) : unit =
+    if tblId >= 0 && childId >= 0 && tblId < nodes.Kind.Length && childId < nodes.Kind.Length then
+        nodes.KeyOff.[childId] <- kOff
+        nodes.KeyLen.[childId] <- kLen
+        nodes.NextSib.[childId] <- -1
+        let first = nodes.Data0.[tblId]
         if first < 0 then
-            nodes.[toff + 1] <- childId
+            nodes.Data0.[tblId] <- childId
         else
             let mutable cur = first
             let mutable guard = 0
-            while cur >= 0 && cur * TOML_NODE_STRIDE + 5 < nodes.Length && nodes.[cur * TOML_NODE_STRIDE + 5] >= 0 && guard < 65536 do
-                cur <- nodes.[cur * TOML_NODE_STRIDE + 5]
+            while cur >= 0 && cur < nodes.NextSib.Length && nodes.NextSib.[cur] >= 0 && guard < 65536 do
+                cur <- nodes.NextSib.[cur]
                 guard <- guard + 1
-            if cur >= 0 && cur * TOML_NODE_STRIDE + 5 < nodes.Length then
-                nodes.[cur * TOML_NODE_STRIDE + 5] <- childId
-        nodes.[toff + 2] <- nodes.[toff + 2] + 1
+            if cur >= 0 && cur < nodes.NextSib.Length then
+                nodes.NextSib.[cur] <- childId
+        nodes.Data1.[tblId] <- nodes.Data1.[tblId] + 1
 
-let tomlArrayAppend (nodes: int array) (arrId: int) (elemId: int) : unit =
-    if arrId >= 0 && elemId >= 0 && arrId * TOML_NODE_STRIDE + 5 < nodes.Length && elemId * TOML_NODE_STRIDE + 5 < nodes.Length then
-        nodes.[elemId * TOML_NODE_STRIDE + 5] <- -1
-        let ao = arrId * TOML_NODE_STRIDE
-        let first = nodes.[ao + 1]
+let tomlArrayAppend (nodes: TomlNodeSoA) (arrId: int) (elemId: int) : unit =
+    if arrId >= 0 && elemId >= 0 && arrId < nodes.Kind.Length && elemId < nodes.Kind.Length then
+        nodes.NextSib.[elemId] <- -1
+        let first = nodes.Data0.[arrId]
         if first < 0 then
-            nodes.[ao + 1] <- elemId
+            nodes.Data0.[arrId] <- elemId
         else
             let mutable cur = first
             let mutable guard = 0
-            while cur >= 0 && cur * TOML_NODE_STRIDE + 5 < nodes.Length && nodes.[cur * TOML_NODE_STRIDE + 5] >= 0 && guard < 65536 do
-                cur <- nodes.[cur * TOML_NODE_STRIDE + 5]
+            while cur >= 0 && cur < nodes.NextSib.Length && nodes.NextSib.[cur] >= 0 && guard < 65536 do
+                cur <- nodes.NextSib.[cur]
                 guard <- guard + 1
-            if cur >= 0 && cur * TOML_NODE_STRIDE + 5 < nodes.Length then
-                nodes.[cur * TOML_NODE_STRIDE + 5] <- elemId
-        nodes.[ao + 2] <- nodes.[ao + 2] + 1
+            if cur >= 0 && cur < nodes.NextSib.Length then
+                nodes.NextSib.[cur] <- elemId
+        nodes.Data1.[arrId] <- nodes.Data1.[arrId] + 1
 
-let tomlArrayLast (nodes: int array) (arrId: int) : int =
-    if arrId < 0 || arrId * TOML_NODE_STRIDE + 2 >= nodes.Length then -1
+let tomlArrayLast (nodes: TomlNodeSoA) (arrId: int) : int =
+    if arrId < 0 || arrId >= nodes.Kind.Length then -1
     else
-        let mutable cur = nodes.[arrId * TOML_NODE_STRIDE + 1]
+        let mutable cur = nodes.Data0.[arrId]
         let mutable guard = 0
-        while cur >= 0 && cur * TOML_NODE_STRIDE + 5 < nodes.Length && nodes.[cur * TOML_NODE_STRIDE + 5] >= 0 && guard < 65536 do
-            cur <- nodes.[cur * TOML_NODE_STRIDE + 5]
+        while cur >= 0 && cur < nodes.NextSib.Length && nodes.NextSib.[cur] >= 0 && guard < 65536 do
+            cur <- nodes.NextSib.[cur]
             guard <- guard + 1
         cur
 
@@ -331,9 +356,9 @@ let tomlParseKeySeg (src: int array) (srcLen: int) (posRef: int array) (textPool
             true
     else false
 
-/// Parse dotted key sequence `k1.k2.k3` into `segOffs.[0..cnt-1]` and `segLens.[0..cnt-1]`. Returns segment count (`0` on error).
-let tomlParseDottedKey (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (textPool: int array) (meta: int array) (segOffs: int array) (segLens: int array) (maxSegs: int) : int =
-    require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && maxSegs >= 1 && segOffs.Length >= maxSegs && segLens.Length >= maxSegs && srcLen >= 0 && srcLen <= src.Length)
+/// Parse dotted key sequence `k1.k2.k3` into `segs.Off.[0..cnt-1]` and `segs.Len.[0..cnt-1]`. Returns segment count (`0` on error).
+let tomlParseDottedKey (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (textPool: int array) (meta: int array) (segs: TomlKeySegSoA) (maxSegs: int) : int =
+    require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && maxSegs >= 1 && segs.Off.Length >= maxSegs && srcLen >= 0 && srcLen <= src.Length)
     ensure fun r -> 0 <= r && r <= maxSegs
     let mutable cnt = 0
     let mutable ok = true
@@ -341,8 +366,8 @@ let tomlParseDottedKey (src: int array) (srcLen: int) (posRef: int array) (sp: i
     while ok && cont && cnt < maxSegs do
         invariant (0 <= cnt && cnt <= maxSegs)
         if tomlParseKeySeg src srcLen posRef textPool meta sp then
-            segOffs.[cnt] <- sp.[0]
-            segLens.[cnt] <- sp.[1]
+            segs.Off.[cnt] <- sp.[0]
+            segs.Len.[cnt] <- sp.[1]
             cnt <- cnt + 1
             let p1 = fdSkipInlineWs src posRef.[0] srcLen
             posRef.[0] <- p1
@@ -355,7 +380,7 @@ let tomlParseDottedKey (src: int array) (srcLen: int) (posRef: int array) (sp: i
     if ok && cnt > 0 then cnt else 0
 
 /// Parse TOML scalar (boolean, int dec/hex/oct/bin, float, datetime/date/time) into a node.
-let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: int array) (textPool: int array) (meta: int array) : int =
+let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let p0 = if posRef.[0] < 0 then 0 elif posRef.[0] > srcLen then srcLen else posRef.[0]
     let mutable p = p0
@@ -498,24 +523,23 @@ let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: i
                     -1
 
 /// Navigate/create dotted table path `[0 .. segCnt - 2]` under `baseTblId`, respecting sealed inline tables!
-let tomlResolveParentTable (nodes: int array) (textPool: int array) (meta: int array) (baseTblId: int) (segOffs: int array) (segLens: int array) (segCnt: int) (forHeader: bool) : int =
-    require (meta.Length >= 8)
+let tomlResolveParentTable (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (baseTblId: int) (segs: TomlKeySegSoA) (segCnt: int) (forHeader: bool) : int =
+    require (meta.Length >= 8 && segCnt >= 0 && segCnt <= segs.Off.Length)
     let mutable cur = baseTblId
     let mutable i = 0
     while i < segCnt - 1 && cur >= 0 do
-        let existing = tomlTableFindEntry nodes textPool cur textPool segOffs.[i] segLens.[i]
-        if existing >= 0 then
-            let eo = existing * TOML_NODE_STRIDE
-            let ek = nodes.[eo]
+        let existing = tomlTableFindEntry nodes textPool cur textPool segs.Off.[i] segs.Len.[i]
+        if existing >= 0 && existing < nodes.Kind.Length then
+            let ek = nodes.Kind.[existing]
             if ek = TOML_TABLE then
                 cur <- existing
             elif ek = TOML_INLINE_TABLE then
-                if (nodes.[eo + 6] &&& TOML_FLAG_SEALED) <> 0 then
+                if (nodes.Flags.[existing] &&& TOML_FLAG_SEALED) <> 0 then
                     meta.[2] <- FD_ERR_SEALED_TABLE
                     cur <- -1
                 else
                     cur <- existing
-            elif ek = TOML_ARRAY && (nodes.[eo + 6] &&& TOML_FLAG_AOT) <> 0 && forHeader then
+            elif ek = TOML_ARRAY && (nodes.Flags.[existing] &&& TOML_FLAG_AOT) <> 0 && forHeader then
                 cur <- tomlArrayLast nodes existing
             else
                 meta.[2] <- FD_ERR_SEALED_TABLE
@@ -524,18 +548,18 @@ let tomlResolveParentTable (nodes: int array) (textPool: int array) (meta: int a
             let sub = tomlAllocNode nodes meta TOML_TABLE (-1) 0 0
             if sub < 0 then cur <- -1
             else
-                tomlTableAppend nodes cur sub segOffs.[i] segLens.[i]
+                tomlTableAppend nodes cur sub segs.Off.[i] segs.Len.[i]
                 cur <- sub
         i <- i + 1
     cur
 
-let tomlInlineAssign (nodes: int array) (textPool: int array) (meta: int array) (tblId: int) (segOffs: int array) (segLens: int array) (sc: int) (valId: int) : bool =
-    require (meta.Length >= 8 && sc >= 1 && sc <= segOffs.Length && sc <= segLens.Length)
-    let parentId = tomlResolveParentTable nodes textPool meta tblId segOffs segLens sc false
+let tomlInlineAssign (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (tblId: int) (segs: TomlKeySegSoA) (sc: int) (valId: int) : bool =
+    require (meta.Length >= 8 && sc >= 1 && sc <= segs.Off.Length)
+    let parentId = tomlResolveParentTable nodes textPool meta tblId segs sc false
     if parentId < 0 then false
     else
-        let lastOff = segOffs.[sc - 1]
-        let lastLen = segLens.[sc - 1]
+        let lastOff = segs.Off.[sc - 1]
+        let lastLen = segs.Len.[sc - 1]
         if tomlTableFindEntry nodes textPool parentId textPool lastOff lastLen >= 0 then
             meta.[2] <- FD_ERR_DUPLICATE
             false
@@ -543,7 +567,7 @@ let tomlInlineAssign (nodes: int array) (textPool: int array) (meta: int array) 
             tomlTableAppend nodes parentId valId lastOff lastLen
             true
 
-let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (nodes: int array) (textPool: int array) (meta: int array) (depth: int) : int =
+let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (depth: int) : int =
     require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= TOML_MAX_DEPTH)
     decreases (TOML_MAX_DEPTH - depth)
     if depth >= TOML_MAX_DEPTH then
@@ -593,12 +617,11 @@ let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: i
                     posRef.[0] <- posRef.[0] + 1
                     tblId
                 else
-                    let segOffs : int array = Array.zeroCreate 16
-                    let segLens : int array = Array.zeroCreate 16
-                    let mutable ok = true
+                    let segs = tomlKeySegSoaCreate 16
+                    let mutable ok = segs.Off.Length >= 16
                     let mutable cont = true
-                    while ok && cont do
-                        let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segOffs segLens 16
+                    while ok && cont && segs.Off.Length >= 16 do
+                        let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segs 16
                         let peq = if sc > 0 then fdSkipInlineWs src posRef.[0] srcLen else srcLen
                         if sc <= 0 || peq >= srcLen || src.[peq] <> 61 then
                             if sc > 0 then meta.[2] <- FD_ERR_SYNTAX; meta.[3] <- peq
@@ -606,7 +629,7 @@ let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: i
                         else
                             posRef.[0] <- peq + 1
                             let valId = tomlParseValue src srcLen posRef sp nodes textPool meta (depth + 1)
-                            if valId < 0 || not (tomlInlineAssign nodes textPool meta tblId segOffs segLens sc valId) then
+                            if valId < 0 || not (tomlInlineAssign nodes textPool meta tblId segs sc valId) then
                                 ok <- false
                             else
                                 let pNext = fdSkipInlineWs src posRef.[0] srcLen
@@ -622,12 +645,12 @@ let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: i
         else
             tomlParseScalar src srcLen posRef nodes textPool meta
 
-let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (nodes: int array) (textPool: int array) (meta: int array) (rootId: int) (segOffs: int array) (segLens: int array) (hdrOut: int array) : bool =
-    require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && segOffs.Length >= 16 && segLens.Length >= 16 && hdrOut.Length >= 2 && srcLen >= 0 && srcLen <= src.Length)
+let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (rootId: int) (segs: TomlKeySegSoA) (hdrOut: int array) : bool =
+    require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && segs.Off.Length >= 16 && hdrOut.Length >= 2 && srcLen >= 0 && srcLen <= src.Length)
     let p0 = posRef.[0]
     let isAot = p0 + 1 < srcLen && src.[p0 + 1] = 91
     posRef.[0] <- if isAot then p0 + 2 else p0 + 1
-    let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segOffs segLens 16
+    let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segs 16
     if sc <= 0 then
         if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
         false
@@ -644,16 +667,16 @@ let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int 
             if pTail < srcLen && src.[pTail] <> 10 && src.[pTail] <> 13 && src.[pTail] <> 35 then
                 meta.[2] <- FD_ERR_SYNTAX; meta.[3] <- pTail; false
             else
-                let parentId = tomlResolveParentTable nodes textPool meta rootId segOffs segLens sc true
+                let parentId = tomlResolveParentTable nodes textPool meta rootId segs sc true
                 if parentId < 0 then false
                 else
-                    let lastOff = segOffs.[sc - 1]
-                    let lastLen = segLens.[sc - 1]
+                    let lastOff = segs.Off.[sc - 1]
+                    let lastLen = segs.Len.[sc - 1]
                     let ex = tomlTableFindEntry nodes textPool parentId textPool lastOff lastLen
                     if isAot then
                         let arrId =
-                            if ex >= 0 then
-                                if nodes.[ex * TOML_NODE_STRIDE] = TOML_ARRAY && (nodes.[ex * TOML_NODE_STRIDE + 6] &&& TOML_FLAG_AOT) <> 0 then ex
+                            if ex >= 0 && ex < nodes.Kind.Length then
+                                if nodes.Kind.[ex] = TOML_ARRAY && (nodes.Flags.[ex] &&& TOML_FLAG_AOT) <> 0 then ex
                                 else meta.[2] <- FD_ERR_DUPLICATE; -1
                             else
                                 let na = tomlAllocNode nodes meta TOML_ARRAY (-1) 0 TOML_FLAG_AOT
@@ -670,10 +693,9 @@ let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int 
                                 true
                     else
                         let mutable ok = true
-                        if ex >= 0 then
-                            let eo = ex * TOML_NODE_STRIDE
-                            if nodes.[eo] = TOML_TABLE && (nodes.[eo + 6] &&& TOML_FLAG_EXPLICIT) = 0 then
-                                nodes.[eo + 6] <- nodes.[eo + 6] ||| TOML_FLAG_EXPLICIT
+                        if ex >= 0 && ex < nodes.Kind.Length then
+                            if nodes.Kind.[ex] = TOML_TABLE && (nodes.Flags.[ex] &&& TOML_FLAG_EXPLICIT) = 0 then
+                                nodes.Flags.[ex] <- nodes.Flags.[ex] ||| TOML_FLAG_EXPLICIT
                                 hdrOut.[0] <- ex
                             else
                                 meta.[2] <- FD_ERR_DUPLICATE; ok <- false
@@ -688,7 +710,7 @@ let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int 
 
 /// Parse TOML 1.0 document. When `allowFlatDepKeys` is true, unquoted dotted keys directly inside `[dependencies]`
 /// (such as `Fidelity.PHG.Mlir = { path = "..." }`) are kept as literal flat keys for `.fidproj` compatibility.
-let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: int array) (textPool: int array) (meta: int array) (allowFlatDepKeys: bool) : int =
+let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (allowFlatDepKeys: bool) : int =
     require (meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     tomlReset meta
     let rootId = tomlAllocNode nodes meta TOML_TABLE (-1) 0 0
@@ -699,16 +721,15 @@ let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: int array) (textPool
         posRef.[0] <- 0
         let mutable curTbl = rootId
         let mutable inDepsSection = false
-        let segOffs : int array = Array.zeroCreate 16
-        let segLens : int array = Array.zeroCreate 16
+        let segs = tomlKeySegSoaCreate 16
         let hdrOut : int array = Array.zeroCreate 2
-        let mutable ok = true
-        while ok && posRef.[0] < srcLen do
+        let mutable ok = segs.Off.Length >= 16
+        while ok && posRef.[0] < srcLen && segs.Off.Length >= 16 do
             posRef.[0] <- tomlSkipWsComments src posRef.[0] srcLen
             if posRef.[0] < srcLen then
                 let p0 = posRef.[0]
                 if src.[p0] = 91 then
-                    if tomlParseHeader src srcLen posRef sp nodes textPool meta rootId segOffs segLens hdrOut then
+                    if tomlParseHeader src srcLen posRef sp nodes textPool meta rootId segs hdrOut then
                         curTbl <- hdrOut.[0]
                         inDepsSection <- hdrOut.[1] <> 0
                     else
@@ -738,7 +759,7 @@ let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: int array) (textPool
                                 else
                                     tomlTableAppend nodes curTbl valId dstOff klen
                     else
-                        let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segOffs segLens 16
+                        let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segs 16
                         if sc <= 0 then
                             if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
                             ok <- false
@@ -751,11 +772,11 @@ let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: int array) (textPool
                                 let valId = tomlParseValue src srcLen posRef sp nodes textPool meta 0
                                 if valId < 0 then ok <- false
                                 else
-                                    let parentId = tomlResolveParentTable nodes textPool meta curTbl segOffs segLens sc false
+                                    let parentId = tomlResolveParentTable nodes textPool meta curTbl segs sc false
                                     if parentId < 0 then ok <- false
                                     else
-                                        let lastOff = segOffs.[sc - 1]
-                                        let lastLen = segLens.[sc - 1]
+                                        let lastOff = segs.Off.[sc - 1]
+                                        let lastLen = segs.Len.[sc - 1]
                                         if tomlTableFindEntry nodes textPool parentId textPool lastOff lastLen >= 0 then
                                             meta.[2] <- FD_ERR_DUPLICATE; ok <- false
                                         else
@@ -773,12 +794,12 @@ let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: int array) (textPool
             if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
             meta.[2]
 
-let tomlParseBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: int array) (meta: int array) : int =
+let tomlParseBytes (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     tomlParseBytesEx src safeLen nodes textPool meta false
 
-let tomlParseFidprojBytes (src: int array) (srcLen: int) (nodes: int array) (textPool: int array) (meta: int array) : int =
+let tomlParseFidprojBytes (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     tomlParseBytesEx src safeLen nodes textPool meta true
@@ -787,7 +808,7 @@ let tomlParseFidprojBytes (src: int array) (srcLen: int) (nodes: int array) (tex
 // Dotted-Path Query API
 // =========================================================================
 
-let tomlTryGetPath (nodes: int array) (textPool: int array) (rootId: int) (path: string) : int =
+let tomlTryGetPath (nodes: TomlNodeSoA) (textPool: int array) (rootId: int) (path: string) : int =
     let pBytes = fdStrToBytes path
     let n = path.Length
     let mutable cur = rootId
@@ -799,43 +820,43 @@ let tomlTryGetPath (nodes: int array) (textPool: int array) (rootId: int) (path:
         if i < n && pBytes.[i] = 46 then i <- i + 1
     cur
 
-let tomlKind (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE < nodes.Length then nodes.[id * TOML_NODE_STRIDE] else -1
+let tomlKind (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Kind.Length then nodes.Kind.[id] else -1
 
-let tomlChildCount (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE + 2 < nodes.Length then nodes.[id * TOML_NODE_STRIDE + 2] else 0
+let tomlChildCount (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Data1.Length then nodes.Data1.[id] else 0
 
-let tomlFirstChild (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE + 1 < nodes.Length then
-        let k = nodes.[id * TOML_NODE_STRIDE]
-        if k = TOML_TABLE || k = TOML_INLINE_TABLE || k = TOML_ARRAY then nodes.[id * TOML_NODE_STRIDE + 1]
+let tomlFirstChild (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
+        if k = TOML_TABLE || k = TOML_INLINE_TABLE || k = TOML_ARRAY then nodes.Data0.[id]
         else -1
     else -1
 
-let tomlNextSibling (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE + 5 < nodes.Length then nodes.[id * TOML_NODE_STRIDE + 5] else -1
+let tomlNextSibling (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.NextSib.Length then nodes.NextSib.[id] else -1
 
-let tomlEntryKey (nodes: int array) (textPool: int array) (id: int) : string =
-    if id >= 0 && id * TOML_NODE_STRIDE + 4 < nodes.Length then
-        fdSliceToStr textPool nodes.[id * TOML_NODE_STRIDE + 3] nodes.[id * TOML_NODE_STRIDE + 4]
+let tomlEntryKey (nodes: TomlNodeSoA) (textPool: int array) (id: int) : string =
+    if id >= 0 && id < nodes.KeyOff.Length then
+        fdSliceToStr textPool nodes.KeyOff.[id] nodes.KeyLen.[id]
     else ""
 
-let tomlAsString (nodes: int array) (textPool: int array) (id: int) : string =
-    if id >= 0 && id * TOML_NODE_STRIDE + 2 < nodes.Length then
-        let k = nodes.[id * TOML_NODE_STRIDE]
+let tomlAsString (nodes: TomlNodeSoA) (textPool: int array) (id: int) : string =
+    if id >= 0 && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
         if k = TOML_STRING || k = TOML_FLOAT || (k >= TOML_OFFSET_DT && k <= TOML_LOCAL_TIME) then
-            fdSliceToStr textPool nodes.[id * TOML_NODE_STRIDE + 1] nodes.[id * TOML_NODE_STRIDE + 2]
+            fdSliceToStr textPool nodes.Data0.[id] nodes.Data1.[id]
         else ""
     else ""
 
-let tomlAsInt (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE + 1 < nodes.Length && nodes.[id * TOML_NODE_STRIDE] = TOML_INT then
-        nodes.[id * TOML_NODE_STRIDE + 1]
+let tomlAsInt (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = TOML_INT then
+        nodes.Data0.[id]
     else 0
 
-let tomlAsBool (nodes: int array) (id: int) : int =
-    if id >= 0 && id * TOML_NODE_STRIDE + 1 < nodes.Length && nodes.[id * TOML_NODE_STRIDE] = TOML_BOOL then
-        nodes.[id * TOML_NODE_STRIDE + 1]
+let tomlAsBool (nodes: TomlNodeSoA) (id: int) : int =
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = TOML_BOOL then
+        nodes.Data0.[id]
     else -1
 
 // =========================================================================
@@ -865,16 +886,15 @@ let tomlEmitKey (out: int array) (pos: int array) (textPool: int array) (kOff: i
             j <- j + 1
         fdEmitByte out pos 34
 
-let rec tomlEmitValue (nodes: int array) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
+let rec tomlEmitValue (nodes: TomlNodeSoA) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
     require (pos.Length >= 1 && depth >= 0 && depth <= TOML_MAX_DEPTH)
     decreases (TOML_MAX_DEPTH - depth)
-    if id >= 0 && depth < TOML_MAX_DEPTH && id * TOML_NODE_STRIDE + 5 < nodes.Length then
-        let o = id * TOML_NODE_STRIDE
-        let k = nodes.[o]
+    if id >= 0 && depth < TOML_MAX_DEPTH && id < nodes.Kind.Length then
+        let k = nodes.Kind.[id]
         if k = TOML_STRING then
             fdEmitByte out pos 34
-            let sOff = nodes.[o + 1]
-            let sLen = nodes.[o + 2]
+            let sOff = nodes.Data0.[id]
+            let sLen = nodes.Data1.[id]
             if sOff >= 0 && sLen > 0 && sOff + sLen <= textPool.Length then
                 let lim = sOff + sLen
                 if lim >= 0 && lim <= textPool.Length then
@@ -898,73 +918,70 @@ let rec tomlEmitValue (nodes: int array) (textPool: int array) (id: int) (out: i
                             p <- p + 1
             fdEmitByte out pos 34
         elif k = TOML_INT then
-            fdEmitInt out pos nodes.[o + 1]
+            fdEmitInt out pos nodes.Data0.[id]
         elif k = TOML_BOOL then
-            if nodes.[o + 1] <> 0 then fdEmitStr out pos "true" else fdEmitStr out pos "false"
+            if nodes.Data0.[id] <> 0 then fdEmitStr out pos "true" else fdEmitStr out pos "false"
         elif k = TOML_FLOAT || (k >= TOML_OFFSET_DT && k <= TOML_LOCAL_TIME) then
-            fdEmitSlice out pos textPool nodes.[o + 1] nodes.[o + 2]
+            fdEmitSlice out pos textPool nodes.Data0.[id] nodes.Data1.[id]
         elif k = TOML_ARRAY then
             fdEmitByte out pos 91
-            let mutable cur = nodes.[o + 1]
+            let mutable cur = nodes.Data0.[id]
             let mutable first = true
             let mutable guard = 0
             while cur >= 0 && guard < 65536 do
                 if not first then fdEmitStr out pos ", "
                 first <- false
                 tomlEmitValue nodes textPool cur out pos (depth + 1)
-                cur <- if cur * TOML_NODE_STRIDE + 5 < nodes.Length then nodes.[cur * TOML_NODE_STRIDE + 5] else -1
+                cur <- if cur < nodes.NextSib.Length then nodes.NextSib.[cur] else -1
                 guard <- guard + 1
             fdEmitByte out pos 93
         elif k = TOML_INLINE_TABLE || k = TOML_TABLE then
             fdEmitStr out pos "{ "
-            let mutable cur = nodes.[o + 1]
+            let mutable cur = nodes.Data0.[id]
             let mutable first = true
             let mutable guard = 0
             while cur >= 0 && guard < 65536 do
-                let co = cur * TOML_NODE_STRIDE
-                if co + 5 < nodes.Length then
+                if cur < nodes.Kind.Length then
                     if not first then fdEmitStr out pos ", "
                     first <- false
-                    tomlEmitKey out pos textPool nodes.[co + 3] nodes.[co + 4]
+                    tomlEmitKey out pos textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur]
                     fdEmitStr out pos " = "
                     tomlEmitValue nodes textPool cur out pos (depth + 1)
-                    cur <- nodes.[co + 5]
+                    cur <- nodes.NextSib.[cur]
                 else cur <- -1
                 guard <- guard + 1
             fdEmitStr out pos " }"
 
-let rec tomlSerializeTable (nodes: int array) (textPool: int array) (tblId: int) (prefixBuf: int array) (npPos: int array) (prefixLen: int) (out: int array) (pos: int array) (depth: int) : unit =
+let rec tomlSerializeTable (nodes: TomlNodeSoA) (textPool: int array) (tblId: int) (prefixBuf: int array) (npPos: int array) (prefixLen: int) (out: int array) (pos: int array) (depth: int) : unit =
     require (npPos.Length >= 1 && pos.Length >= 1 && depth >= 0 && depth <= TOML_MAX_DEPTH)
     decreases (TOML_MAX_DEPTH - depth)
-    if tblId >= 0 && depth < TOML_MAX_DEPTH && tblId * TOML_NODE_STRIDE + 5 < nodes.Length then
+    if tblId >= 0 && depth < TOML_MAX_DEPTH && tblId < nodes.Kind.Length then
         // Pass 1: emit non-table / inline-table / non-AOT scalar & array entries first
-        let mutable cur = nodes.[tblId * TOML_NODE_STRIDE + 1]
+        let mutable cur = nodes.Data0.[tblId]
         let mutable guard = 0
         while cur >= 0 && guard < 65536 do
-            let co = cur * TOML_NODE_STRIDE
-            if co + 6 < nodes.Length then
-                let ck = nodes.[co]
-                let isAot = ck = TOML_ARRAY && (nodes.[co + 6] &&& TOML_FLAG_AOT) <> 0
+            if cur < nodes.Kind.Length then
+                let ck = nodes.Kind.[cur]
+                let isAot = ck = TOML_ARRAY && (nodes.Flags.[cur] &&& TOML_FLAG_AOT) <> 0
                 if ck <> TOML_TABLE && not isAot then
-                    tomlEmitKey out pos textPool nodes.[co + 3] nodes.[co + 4]
+                    tomlEmitKey out pos textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur]
                     fdEmitStr out pos " = "
                     tomlEmitValue nodes textPool cur out pos (depth + 1)
                     fdEmitByte out pos 10
-                cur <- nodes.[co + 5]
+                cur <- nodes.NextSib.[cur]
             else cur <- -1
             guard <- guard + 1
         // Pass 2: emit `[subtable]` and `[[aot]]` sections reusing `prefixBuf` stack-wise (zero allocations!)
-        cur <- nodes.[tblId * TOML_NODE_STRIDE + 1]
+        cur <- nodes.Data0.[tblId]
         guard <- 0
         while cur >= 0 && guard < 65536 do
-            let co = cur * TOML_NODE_STRIDE
-            if co + 6 < nodes.Length then
-                let ck = nodes.[co]
-                let isAot = ck = TOML_ARRAY && (nodes.[co + 6] &&& TOML_FLAG_AOT) <> 0
+            if cur < nodes.Kind.Length then
+                let ck = nodes.Kind.[cur]
+                let isAot = ck = TOML_ARRAY && (nodes.Flags.[cur] &&& TOML_FLAG_AOT) <> 0
                 if ck = TOML_TABLE || isAot then
                     npPos.[0] <- prefixLen
                     if prefixLen > 0 then fdEmitByte prefixBuf npPos 46
-                    tomlEmitKey prefixBuf npPos textPool nodes.[co + 3] nodes.[co + 4]
+                    tomlEmitKey prefixBuf npPos textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur]
                     let childPfxLen = npPos.[0]
                     if ck = TOML_TABLE then
                         if pos.[0] > 0 then fdEmitByte out pos 10
@@ -973,7 +990,7 @@ let rec tomlSerializeTable (nodes: int array) (textPool: int array) (tblId: int)
                         fdEmitStr out pos "]\n"
                         tomlSerializeTable nodes textPool cur prefixBuf npPos childPfxLen out pos (depth + 1)
                     else
-                        let mutable elem = nodes.[co + 1]
+                        let mutable elem = nodes.Data0.[cur]
                         let mutable eg = 0
                         while elem >= 0 && eg < 65536 do
                             if pos.[0] > 0 then fdEmitByte out pos 10
@@ -981,13 +998,13 @@ let rec tomlSerializeTable (nodes: int array) (textPool: int array) (tblId: int)
                             fdEmitSlice out pos prefixBuf 0 childPfxLen
                             fdEmitStr out pos "]]\n"
                             tomlSerializeTable nodes textPool elem prefixBuf npPos childPfxLen out pos (depth + 1)
-                            elem <- if elem * TOML_NODE_STRIDE + 5 < nodes.Length then nodes.[elem * TOML_NODE_STRIDE + 5] else -1
+                            elem <- if elem < nodes.NextSib.Length then nodes.NextSib.[elem] else -1
                             eg <- eg + 1
-                cur <- nodes.[co + 5]
+                cur <- nodes.NextSib.[cur]
             else cur <- -1
             guard <- guard + 1
 
-let tomlSerialize (nodes: int array) (textPool: int array) (rootId: int) (out: int array) : int =
+let tomlSerialize (nodes: TomlNodeSoA) (textPool: int array) (rootId: int) (out: int array) : int =
     let pos : int array = Array.zeroCreate 1
     let prefixBuf : int array = Array.zeroCreate 512
     let npPos : int array = Array.zeroCreate 1
