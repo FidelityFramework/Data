@@ -1,0 +1,25 @@
+# Clef Workspace Configuration
+workspace:
+  name: ClefWorkspace
+  version: 0.6.0
+  pure_clef: true
+  word_size: 64
+packages:
+  - name: Fidelity.Data
+    kind: library
+    formats:
+      - toml
+      - json
+      - csv
+      - yaml
+      - xml
+  - name: Composer
+    kind: executable
+    targets:
+      - cpu
+      - jsir
+      - mcu
+limits:
+  max_premises: 4
+  timeout_ms: 5000
+  strict: true
