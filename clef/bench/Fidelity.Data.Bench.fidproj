@@ -10,7 +10,7 @@ word_size = 64
 
 [dependencies]
 ClefArena = { path = "../../../clef/src/ClefArena/ClefArena.fidproj" }
-Composer.Platform = { path = "../../../Composer/src/Composer.Platform.fidproj" }
+Composer.Hosting = { path = "../../../Composer/src/Composer.Hosting/Composer.Hosting.fidproj" }
 Fidelity.Data = { path = "../Fidelity.Data.fidproj" }
 
 [build]
