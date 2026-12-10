@@ -1,5 +1,5 @@
 module Fidelity.Data.Bench
-open ClefCompiler.Core
+open Clef.Arena.Core
 open Composer.Hosting.HostPlatform
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Json
