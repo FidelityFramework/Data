@@ -14,27 +14,33 @@ open Fidelity.Data.SpanScanner
 let [<Literal>] CSV_ROW_COLS = 2
 let [<Literal>] CSV_FLD_COLS = 2
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type CsvRowSoA =
     { FirstFld: View<int>
       FldCnt: View<int> }
+    invariant (FldCnt.Length = FirstFld.Length && View.disjoint FirstFld FldCnt)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type CsvFldSoA =
     { Off: View<int>
       Len: View<int> }
+    invariant (Len.Length = Off.Length && View.disjoint Off Len)
 
 let csvRowSoaCreate (cap: int) : CsvRowSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * CSV_ROW_COLS + 16)
-    { FirstFld = Arena.alloc a n
-      FldCnt = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    { FirstFld = c0
+      FldCnt = c1 }
 
 let csvFldSoaCreate (cap: int) : CsvFldSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * CSV_FLD_COLS + 16)
-    { Off = Arena.alloc a n
-      Len = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    { Off = c0
+      Len = c1 }
 
 prove csv_arena_layout =
     ensure (CSV_ROW_COLS = 2 && CSV_FLD_COLS = 2)

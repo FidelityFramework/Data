@@ -25,7 +25,7 @@ let [<Literal>] YAML_MAPPING = 3
 let [<Literal>] YAML_NODE_COLS = 6
 let [<Literal>] YAML_MAX_DEPTH = 64
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type YamlNodeSoA =
     { Kind: View<int>
       Data0: View<int>
@@ -33,16 +33,23 @@ type YamlNodeSoA =
       KeyOff: View<int>
       KeyLen: View<int>
       NextSib: View<int> }
+    invariant (Data0.Length = Kind.Length && Data1.Length = Kind.Length && KeyOff.Length = Kind.Length && KeyLen.Length = Kind.Length && NextSib.Length = Kind.Length && View.disjoint Kind Data0 && View.disjoint Kind Data1 && View.disjoint Kind KeyOff && View.disjoint Kind KeyLen && View.disjoint Kind NextSib && View.disjoint Data0 Data1 && View.disjoint Data0 KeyOff && View.disjoint Data0 KeyLen && View.disjoint Data0 NextSib && View.disjoint Data1 KeyOff && View.disjoint Data1 KeyLen && View.disjoint Data1 NextSib && View.disjoint KeyOff KeyLen && View.disjoint KeyOff NextSib && View.disjoint KeyLen NextSib)
 
 let yamlNodeSoaCreate (cap: int) : YamlNodeSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * YAML_NODE_COLS + 16)
-    { Kind = Arena.alloc a n
-      Data0 = Arena.alloc a n
-      Data1 = Arena.alloc a n
-      KeyOff = Arena.alloc a n
-      KeyLen = Arena.alloc a n
-      NextSib = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
+    { Kind = c0
+      Data0 = c1
+      Data1 = c2
+      KeyOff = c3
+      KeyLen = c4
+      NextSib = c5 }
 
 prove yaml_layout_sound =
     ensure (YAML_NULL = 0 && YAML_MAPPING = 3 && YAML_NODE_COLS = 6 && YAML_MAX_DEPTH = 64)

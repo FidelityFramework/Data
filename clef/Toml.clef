@@ -36,7 +36,7 @@ let [<Literal>] TOML_FLAG_SEALED = 1
 let [<Literal>] TOML_FLAG_EXPLICIT = 2
 let [<Literal>] TOML_FLAG_AOT = 4
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type TomlNodeSoA =
     { Kind: View<int>
       Data0: View<int>
@@ -46,29 +46,41 @@ type TomlNodeSoA =
       NextSib: View<int>
       Flags: View<int>
       Aux: View<int> }
+    invariant (Data0.Length = Kind.Length && Data1.Length = Kind.Length && KeyOff.Length = Kind.Length && KeyLen.Length = Kind.Length && NextSib.Length = Kind.Length && Flags.Length = Kind.Length && Aux.Length = Kind.Length)
 
-[<Struct; StructOfArrays(Layout = SoALayout.Natural)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type TomlKeySegSoA =
     { Off: View<int>
       Len: View<int> }
+    invariant (Len.Length = Off.Length && View.disjoint Off Len)
 
 let tomlNodeSoaCreate (cap: int) : TomlNodeSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * TOML_NODE_COLS + 16)
-    { Kind = Arena.alloc a n
-      Data0 = Arena.alloc a n
-      Data1 = Arena.alloc a n
-      KeyOff = Arena.alloc a n
-      KeyLen = Arena.alloc a n
-      NextSib = Arena.alloc a n
-      Flags = Arena.alloc a n
-      Aux = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
+    let c6 : View<int> = Arena.alloc a n
+    let c7 : View<int> = Arena.alloc a n
+    { Kind = c0
+      Data0 = c1
+      Data1 = c2
+      KeyOff = c3
+      KeyLen = c4
+      NextSib = c5
+      Flags = c6
+      Aux = c7 }
 
 let tomlKeySegSoaCreate (cap: int) : TomlKeySegSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * TOML_KEYSEG_COLS + 16)
-    { Off = Arena.alloc a n
-      Len = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    { Off = c0
+      Len = c1 }
 
 prove toml_layout_sound =
     ensure (TOML_STRING = 0 && TOML_TABLE = 10 && TOML_NODE_COLS = 8 && TOML_FLAG_SEALED = 1 && TOML_FLAG_EXPLICIT = 2 && TOML_FLAG_AOT = 4)

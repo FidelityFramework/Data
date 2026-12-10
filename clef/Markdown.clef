@@ -105,7 +105,7 @@ let [<Literal>] MD_ATTR_COLS = 4
 let [<Literal>] MD_EDGE_COLS = 4
 let [<Literal>] MD_MAX_DEPTH = 32
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type MdNodeCoreSoA =
     { Kind: View<int>
       D0: View<int>
@@ -113,67 +113,90 @@ type MdNodeCoreSoA =
       A0: View<int>
       A1: View<int>
       FirstAttr: View<int> }
+    invariant (D0.Length = Kind.Length && D1.Length = Kind.Length && A0.Length = Kind.Length && A1.Length = Kind.Length && FirstAttr.Length = Kind.Length && View.disjoint Kind D0 && View.disjoint Kind D1 && View.disjoint Kind A0 && View.disjoint Kind A1 && View.disjoint Kind FirstAttr && View.disjoint D0 D1 && View.disjoint D0 A0 && View.disjoint D0 A1 && View.disjoint D0 FirstAttr && View.disjoint D1 A0 && View.disjoint D1 A1 && View.disjoint D1 FirstAttr && View.disjoint A0 A1 && View.disjoint A0 FirstAttr && View.disjoint A1 FirstAttr)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type MdNodeTreeSoA =
     { AttrCnt: View<int>
       FirstChild: View<int>
       ChildCnt: View<int>
       NextSib: View<int>
       LastChild: View<int> }
+    invariant (FirstChild.Length = AttrCnt.Length && ChildCnt.Length = AttrCnt.Length && NextSib.Length = AttrCnt.Length && LastChild.Length = AttrCnt.Length && View.disjoint AttrCnt FirstChild && View.disjoint AttrCnt ChildCnt && View.disjoint AttrCnt NextSib && View.disjoint AttrCnt LastChild && View.disjoint FirstChild ChildCnt && View.disjoint FirstChild NextSib && View.disjoint FirstChild LastChild && View.disjoint ChildCnt NextSib && View.disjoint ChildCnt LastChild && View.disjoint NextSib LastChild)
 
 [<Struct>]
 type MdNodeSoA =
     { Core: MdNodeCoreSoA
       Tree: MdNodeTreeSoA }
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type MdAttrSoA =
     { NameOff: View<int>
       NameLen: View<int>
       ValOff: View<int>
       ValLen: View<int> }
+    invariant (NameLen.Length = NameOff.Length && ValOff.Length = NameOff.Length && ValLen.Length = NameOff.Length && View.disjoint NameOff NameLen && View.disjoint NameOff ValOff && View.disjoint NameOff ValLen && View.disjoint NameLen ValOff && View.disjoint NameLen ValLen && View.disjoint ValOff ValLen)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type MdEdgeSoA =
     { Kind: View<int>
       Src: View<int>
       Dst: View<int>
       Aux: View<int> }
+    invariant (Src.Length = Kind.Length && Dst.Length = Kind.Length && Aux.Length = Kind.Length && View.disjoint Kind Src && View.disjoint Kind Dst && View.disjoint Kind Aux && View.disjoint Src Dst && View.disjoint Src Aux && View.disjoint Dst Aux)
 
 let mdNodeSoaCreate (cap: int) : MdNodeSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_NODE_COLS + 16)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
     let core : MdNodeCoreSoA =
-        { Kind = Arena.alloc a n
-          D0 = Arena.alloc a n
-          D1 = Arena.alloc a n
-          A0 = Arena.alloc a n
-          A1 = Arena.alloc a n
-          FirstAttr = Arena.alloc a n }
+        { Kind = c0
+          D0 = c1
+          D1 = c2
+          A0 = c3
+          A1 = c4
+          FirstAttr = c5 }
+    let t0 : View<int> = Arena.alloc a n
+    let t1 : View<int> = Arena.alloc a n
+    let t2 : View<int> = Arena.alloc a n
+    let t3 : View<int> = Arena.alloc a n
+    let t4 : View<int> = Arena.alloc a n
     let tree : MdNodeTreeSoA =
-        { AttrCnt = Arena.alloc a n
-          FirstChild = Arena.alloc a n
-          ChildCnt = Arena.alloc a n
-          NextSib = Arena.alloc a n
-          LastChild = Arena.alloc a n }
+        { AttrCnt = t0
+          FirstChild = t1
+          ChildCnt = t2
+          NextSib = t3
+          LastChild = t4 }
     { Core = core; Tree = tree }
 
 let mdAttrSoaCreate (cap: int) : MdAttrSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_ATTR_COLS + 16)
-    { NameOff = Arena.alloc a n
-      NameLen = Arena.alloc a n
-      ValOff = Arena.alloc a n
-      ValLen = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    { NameOff = c0
+      NameLen = c1
+      ValOff = c2
+      ValLen = c3 }
 
 let mdEdgeSoaCreate (cap: int) : MdEdgeSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_EDGE_COLS + 16)
-    { Kind = Arena.alloc a n
-      Src = Arena.alloc a n
-      Dst = Arena.alloc a n
-      Aux = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    { Kind = c0
+      Src = c1
+      Dst = c2
+      Aux = c3 }
 
 // Compile-time ProofKernel invariants (zero runtime MLIR ops)
 prove md_soa_layout_disjoint =

@@ -24,7 +24,7 @@ let [<Literal>] XML_NODE_COLS = 8
 let [<Literal>] XML_ATTR_COLS = 4
 let [<Literal>] XML_MAX_DEPTH = 64
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type XmlNodeSoA =
     { Kind: View<int>
       NameOff: View<int>
@@ -34,33 +34,47 @@ type XmlNodeSoA =
       FirstChild: View<int>
       ChildCnt: View<int>
       NextSib: View<int> }
+    invariant (NameOff.Length = Kind.Length && NameLen.Length = Kind.Length && FirstAttr.Length = Kind.Length && AttrCnt.Length = Kind.Length && FirstChild.Length = Kind.Length && ChildCnt.Length = Kind.Length && NextSib.Length = Kind.Length)
 
-[<Struct; StructOfArrays(Layout = SoALayout.CacheLine)>]
+[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
 type XmlAttrSoA =
     { NameOff: View<int>
       NameLen: View<int>
       ValOff: View<int>
       ValLen: View<int> }
+    invariant (NameLen.Length = NameOff.Length && ValOff.Length = NameOff.Length && ValLen.Length = NameOff.Length && View.disjoint NameOff NameLen && View.disjoint NameOff ValOff && View.disjoint NameOff ValLen && View.disjoint NameLen ValOff && View.disjoint NameLen ValLen && View.disjoint ValOff ValLen)
 
 let xmlNodeSoaCreate (cap: int) : XmlNodeSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * XML_NODE_COLS + 16)
-    { Kind = Arena.alloc a n
-      NameOff = Arena.alloc a n
-      NameLen = Arena.alloc a n
-      FirstAttr = Arena.alloc a n
-      AttrCnt = Arena.alloc a n
-      FirstChild = Arena.alloc a n
-      ChildCnt = Arena.alloc a n
-      NextSib = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
+    let c6 : View<int> = Arena.alloc a n
+    let c7 : View<int> = Arena.alloc a n
+    { Kind = c0
+      NameOff = c1
+      NameLen = c2
+      FirstAttr = c3
+      AttrCnt = c4
+      FirstChild = c5
+      ChildCnt = c6
+      NextSib = c7 }
 
 let xmlAttrSoaCreate (cap: int) : XmlAttrSoA =
     let n = if cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * XML_ATTR_COLS + 16)
-    { NameOff = Arena.alloc a n
-      NameLen = Arena.alloc a n
-      ValOff = Arena.alloc a n
-      ValLen = Arena.alloc a n }
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    { NameOff = c0
+      NameLen = c1
+      ValOff = c2
+      ValLen = c3 }
 
 prove xml_layout_sound =
     ensure (XML_ELEMENT = 0 && XML_PI = 4 && XML_NODE_COLS = 8 && XML_ATTR_COLS = 4 && XML_MAX_DEPTH = 64)
