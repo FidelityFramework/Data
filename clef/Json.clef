@@ -2,18 +2,26 @@ module Fidelity.Data.Json
 open Fidelity.Data.SpanScanner
 
 // =========================================================================
-// Pure-NTU Zero-Allocation RFC 8259 JSON Parser & Serializer
+// Pure-NTU Zero-Allocation RFC 8259 JSON Parser, Index & Serializer
 // - Exact numeric token preservation (never converts integers via float!)
 // - Full \uXXXX + UTF-16 surrogate pair decoding, strict RFC 8259 validation
+// - Fail-closed error reporting everywhere (zero silent 65536/depth/output drops)
+// - Checked O(1)-per-step child cursor (`JsonChildCursor`) bounded by validated
+//   child count and arena extent, catching cycles and structural corruption
+// - Open-addressed object key index (`JsonObjIndex`) for O(1) expected lookups
+// - Byte-dense borrowed parser (`jsonParseBorrowed` + `JsonSpanSoA`):
+//     unescaped strings, keys, and numbers borrow directly from `src` (0 copy);
+//     escaped strings decode into a compact `escPool` at offset `(srcLen + 1) + escOff`;
+//     every node records its exact raw byte span `[SpanOff..SpanOff+SpanLen)` in `src`.
 // - RFC 0007 Arena-backed StructOfArrays:
 //     JsonNodeSoA (6 CacheLine-aligned columns per node):
 //       Kind (JSON_NULL..JSON_OBJECT)
 //       Data0 (strOff / numOff / bool 0|1 / firstChildId for arr/obj)
 //       Data1 (strLen / numLen / childCount for arr/obj)
-//       KeyOff (byte offset in textPool if object member, else -1)
+//       KeyOff (byte offset in pool/borrowed space if object member, else -1)
 //       KeyLen (byte len if object member, else 0)
 //       NextSib (node id of next element/member, or -1)
-//     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
+//     meta: [0]=nodeCnt, [1]=poolLen, [2]=errCode, [3]=errPos, [4]=rootId, [5]=srcLen
 // =========================================================================
 
 let literal JSON_NULL = 0
@@ -24,6 +32,7 @@ let literal JSON_ARRAY = 4
 let literal JSON_OBJECT = 5
 
 let literal JSON_NODE_COLS = 6
+let literal JSON_SPAN_COLS = 2
 let literal JSON_MAX_DEPTH = 128
 
 type JsonNodeSoA : struct(alignment = CacheLine) =
@@ -34,6 +43,31 @@ type JsonNodeSoA : struct(alignment = CacheLine) =
       KeyLen: View<int>
       NextSib: View<int> }
     invariant (Data0.Length = Kind.Length && Data1.Length = Kind.Length && KeyOff.Length = Kind.Length && KeyLen.Length = Kind.Length && NextSib.Length = Kind.Length && View.disjoint Kind Data0 && View.disjoint Kind Data1 && View.disjoint Kind KeyOff && View.disjoint Kind KeyLen && View.disjoint Kind NextSib && View.disjoint Data0 Data1 && View.disjoint Data0 KeyOff && View.disjoint Data0 KeyLen && View.disjoint Data0 NextSib && View.disjoint Data1 KeyOff && View.disjoint Data1 KeyLen && View.disjoint Data1 NextSib && View.disjoint KeyOff KeyLen && View.disjoint KeyOff NextSib && View.disjoint KeyLen NextSib)
+
+type JsonSpanSoA : struct(alignment = CacheLine) =
+    { SpanOff: View<int>
+      SpanLen: View<int> }
+    invariant (SpanLen.Length = SpanOff.Length && View.disjoint SpanOff SpanLen)
+
+/// Checked O(1)-per-step child iterator over `JSON_OBJECT` and `JSON_ARRAY` nodes.
+/// Bounded by validated child count (`Data1`) and arena extent; fails closed with
+/// `FD_ERR_CORRUPT` on cycles, self-loops, premature termination, or out-of-range links.
+/// State slots: [0]=containerId, [1]=cur, [2]=remaining, [3]=nodeCap, [4]=err (zero-alloc per step).
+type JsonChildCursor : struct =
+    { State: int array }
+
+/// Open-addressed hash index over a `JSON_OBJECT`'s direct members (first-wins parity).
+/// Carries live `NodeCount` and `PoolLen` bounds so lookups reject stale arena entries.
+type JsonObjIndex : struct =
+    { ObjId: int
+      Slots: View<int>
+      Hashes: View<int>
+      Mask: int
+      Count: int
+      NodeCount: int
+      PoolLen: int
+      Err: int }
+    invariant (Hashes.Length = Slots.Length && View.disjoint Slots Hashes)
 
 let jsonNodeSoaCreate (cap: int) : JsonNodeSoA =
     let n = if cap > 0 then cap else 1
@@ -51,8 +85,16 @@ let jsonNodeSoaCreate (cap: int) : JsonNodeSoA =
       KeyLen = c4
       NextSib = c5 }
 
+let jsonSpanSoaCreate (cap: int) : JsonSpanSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * JSON_SPAN_COLS + 16)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    { SpanOff = c0
+      SpanLen = c1 }
+
 prove json_kinds_compact =
-    ensure (JSON_NULL = 0 && JSON_OBJECT = 5 && JSON_NODE_COLS = 6 && JSON_MAX_DEPTH = 128)
+    ensure (JSON_NULL = 0 && JSON_OBJECT = 5 && JSON_NODE_COLS = 6 && JSON_SPAN_COLS = 2 && JSON_MAX_DEPTH = 128)
 
 let jsonReset (meta: int array) : unit =
     require (meta.Length >= 8)
@@ -61,6 +103,7 @@ let jsonReset (meta: int array) : unit =
     meta.[2] <- FD_OK
     meta.[3] <- 0
     meta.[4] <- -1
+    meta.[5] <- 0
 
 let jsonAllocNode (nodes: JsonNodeSoA) (meta: int array) (kind: int) (d0: int) (d1: int) : int =
     require (meta.Length >= 8)
@@ -81,7 +124,7 @@ let jsonAllocNode (nodes: JsonNodeSoA) (meta: int array) (kind: int) (d0: int) (
 
 /// Validate RFC 8259 numeric token syntax `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
 let jsonValidateNumberSlice (buf: int array) (off: int) (len: int) : bool =
-    if len <= 0 || off < 0 || off + len > buf.Length then false
+    if len <= 0 || off < 0 || off > buf.Length || len > buf.Length - off then false
     else
         let mutable i = 0
         let mutable ok = true
@@ -112,29 +155,33 @@ let jsonValidateNumberSlice (buf: int array) (off: int) (len: int) : bool =
         ok && i = len
 
 let jsonParseHex4 (buf: int array) (p: int) (srcLen: int) : int =
-    if p < 0 || p + 4 > srcLen || p + 4 > buf.Length then -1
+    if p < 0 || p > srcLen || 4 > srcLen - p || p + 4 > buf.Length then -1
     elif fdIsHexDigit buf.[p] && fdIsHexDigit buf.[p + 1] && fdIsHexDigit buf.[p + 2] && fdIsHexDigit buf.[p + 3] then
         (fdHexVal buf.[p] <<< 12) ||| (fdHexVal buf.[p + 1] <<< 8) ||| (fdHexVal buf.[p + 2] <<< 4) ||| fdHexVal buf.[p + 3]
     else -1
 
+/// Fail-closed JSON string escape decoder: propagates `FD_ERR_OVERFLOW` on pool exhaustion
+/// and `FD_ERR_INVALID_ESCAPE` / `FD_ERR_EOF` on malformed escapes.
 let jsonDecodeEscape (src: int array) (srcLen: int) (pRef: int array) (textPool: int array) (tpPos: int array) (meta: int array) : bool =
     require (pRef.Length >= 1 && tpPos.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let p0 = pRef.[0]
     if p0 < 0 || p0 >= srcLen then
         meta.[2] <- FD_ERR_EOF
+        meta.[3] <- p0
         false
     else
         let esc = src.[p0]
         let mutable p = p0 + 1
         let mutable ok = true
-        if esc = 34 then fdEmitByte textPool tpPos 34
-        elif esc = 92 then fdEmitByte textPool tpPos 92
-        elif esc = 47 then fdEmitByte textPool tpPos 47
-        elif esc = 98 then fdEmitByte textPool tpPos 8
-        elif esc = 102 then fdEmitByte textPool tpPos 12
-        elif esc = 110 then fdEmitByte textPool tpPos 10
-        elif esc = 114 then fdEmitByte textPool tpPos 13
-        elif esc = 116 then fdEmitByte textPool tpPos 9
+        let mutable emitRc = FD_OK
+        if esc = 34 then emitRc <- fdTryEmitByte textPool tpPos 34
+        elif esc = 92 then emitRc <- fdTryEmitByte textPool tpPos 92
+        elif esc = 47 then emitRc <- fdTryEmitByte textPool tpPos 47
+        elif esc = 98 then emitRc <- fdTryEmitByte textPool tpPos 8
+        elif esc = 102 then emitRc <- fdTryEmitByte textPool tpPos 12
+        elif esc = 110 then emitRc <- fdTryEmitByte textPool tpPos 10
+        elif esc = 114 then emitRc <- fdTryEmitByte textPool tpPos 13
+        elif esc = 116 then emitRc <- fdTryEmitByte textPool tpPos 9
         elif esc = 117 then
             if p + 4 > srcLen then
                 meta.[2] <- FD_ERR_INVALID_ESCAPE; meta.[3] <- p; ok <- false
@@ -149,24 +196,83 @@ let jsonDecodeEscape (src: int array) (srcLen: int) (pRef: int array) (textPool:
                             let u2 = jsonParseHex4 src (p + 2) srcLen
                             if u2 >= 56320 && u2 <= 57343 then
                                 p <- p + 6
-                                fdEmitUtf8 textPool tpPos (65536 + ((u1 - 55296) <<< 10) + (u2 - 56320))
+                                emitRc <- fdTryEmitUtf8 textPool tpPos (65536 + ((u1 - 55296) <<< 10) + (u2 - 56320))
                             else
-                                meta.[2] <- FD_ERR_INVALID_ESCAPE; ok <- false
+                                meta.[2] <- FD_ERR_INVALID_ESCAPE; meta.[3] <- p; ok <- false
                         else
-                            meta.[2] <- FD_ERR_INVALID_ESCAPE; ok <- false
+                            meta.[2] <- FD_ERR_INVALID_ESCAPE; meta.[3] <- p; ok <- false
                     elif u1 >= 56320 && u1 <= 57343 then
-                        meta.[2] <- FD_ERR_INVALID_ESCAPE; ok <- false
+                        meta.[2] <- FD_ERR_INVALID_ESCAPE; meta.[3] <- p0; ok <- false
                     else
-                        fdEmitUtf8 textPool tpPos u1
+                        emitRc <- fdTryEmitUtf8 textPool tpPos u1
         else
             meta.[2] <- FD_ERR_INVALID_ESCAPE; meta.[3] <- p0; ok <- false
+        if ok && emitRc <> FD_OK then
+            meta.[2] <- if emitRc = FD_ERR_OUTPUT_FULL then FD_ERR_OVERFLOW else emitRc
+            meta.[3] <- p0
+            ok <- false
         pRef.[0] <- p
         ok
 
-/// Parse JSON quoted string starting at `"` (`scratch.[0]`). Writes decoded UTF-8 into `textPool`,
-/// returning `(outOff, outLen)` in `scratch.[1..2]` and updated cursor in `scratch.[0]`. Zero inner allocations!
-let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (textPool: int array) (meta: int array) : bool =
-    require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
+/// Decode escaped JSON string body starting at `p0` (after opening `"`) into `dstPool`.
+/// Reuses caller-provided `tpPos` and `pRef` (length >= 1) for zero inner allocations.
+let jsonDecodeStringEscaped (src: int array) (srcLen: int) (p0: int) (scratch: int array) (dstPool: int array) (tpPos: int array) (pRef: int array) (meta: int array) (offBias: int) : bool =
+    require (scratch.Length >= 6 && tpPos.Length >= 1 && pRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
+    let dstStart = meta.[1]
+    if p0 < 0 || p0 > srcLen then
+        meta.[2] <- FD_ERR_CORRUPT
+        meta.[3] <- p0
+        false
+    elif dstStart < 0 || dstStart > dstPool.Length || offBias < 0 || dstStart > 9223372036854775807 - offBias then
+        meta.[2] <- FD_ERR_OVERFLOW
+        meta.[3] <- p0
+        false
+    else
+        tpPos.[0] <- dstStart
+        let mutable p = p0
+        let mutable ok = true
+        let mutable doneStr = false
+        while ok && not doneStr && p < srcLen do
+            let rawEnd = fdScanJsonPlainRun src p srcLen
+            let runEnd = if rawEnd < p then p elif rawEnd <= srcLen then rawEnd else srcLen
+            if runEnd > p then
+                let rlen = runEnd - p
+                if rlen > dstPool.Length - tpPos.[0] then
+                    meta.[2] <- FD_ERR_OVERFLOW
+                    meta.[3] <- p
+                    ok <- false
+                else
+                    Array.blit src p dstPool tpPos.[0] rlen
+                    tpPos.[0] <- tpPos.[0] + rlen
+                    p <- runEnd
+            if ok && p < srcLen then
+                let b = src.[p]
+                if b = 34 then
+                    p <- p + 1
+                    doneStr <- true
+                elif b = 92 then
+                    pRef.[0] <- p + 1
+                    ok <- jsonDecodeEscape src srcLen pRef dstPool tpPos meta
+                    p <- pRef.[0]
+                else
+                    meta.[2] <- FD_ERR_SYNTAX
+                    meta.[3] <- p
+                    ok <- false
+        if ok && doneStr then
+            meta.[1] <- tpPos.[0]
+            scratch.[1] <- offBias + dstStart
+            scratch.[2] <- tpPos.[0] - dstStart
+            scratch.[0] <- p
+            true
+        else
+            if meta.[2] = FD_OK then
+                meta.[2] <- FD_ERR_EOF
+                meta.[3] <- p
+            false
+
+/// Parse JSON quoted string starting at `"` (`scratch.[0]`), writing decoded UTF-8 into `textPool`.
+let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (textPool: int array) (tpPos: int array) (pRef: int array) (meta: int array) : bool =
+    require (scratch.Length >= 6 && tpPos.Length >= 1 && pRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let startQ = scratch.[0]
     if startQ < 0 || startQ >= srcLen || src.[startQ] <> 34 then
         meta.[2] <- FD_ERR_SYNTAX
@@ -176,10 +282,9 @@ let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (tex
         let p0 = startQ + 1
         let plainEnd = fdScanJsonPlainRun src p0 srcLen
         if plainEnd < srcLen && src.[plainEnd] = 34 then
-            // Fast path: unescaped plain string — bulk blit into textPool!
             let slen = plainEnd - p0
             let dstOff = meta.[1]
-            if dstOff + slen > textPool.Length then
+            if dstOff < 0 || dstOff > textPool.Length || slen > textPool.Length - dstOff then
                 meta.[2] <- FD_ERR_OVERFLOW
                 meta.[3] <- p0
                 false
@@ -191,50 +296,29 @@ let jsonParseStringFast (src: int array) (srcLen: int) (scratch: int array) (tex
                 scratch.[0] <- plainEnd + 1
                 true
         else
-            // Slow path: decode escape sequences + \uXXXX surrogate pairs (reuses scratch.[3..4]!)
-            let dstStart = meta.[1]
-            let tpPos : int array = Array.zeroCreate 1
-            tpPos.[0] <- dstStart
-            let pRef : int array = Array.zeroCreate 1
-            let mutable p = p0
-            let mutable ok = true
-            let mutable doneStr = false
-            while ok && not doneStr && p < srcLen do
-                let rawEnd = fdScanJsonPlainRun src p srcLen
-                let runEnd = if rawEnd < p then p elif rawEnd <= srcLen then rawEnd else srcLen
-                if runEnd > p then
-                    let rlen = runEnd - p
-                    if tpPos.[0] + rlen > textPool.Length then
-                        meta.[2] <- FD_ERR_OVERFLOW
-                        ok <- false
-                    else
-                        Array.blit src p textPool tpPos.[0] rlen
-                        tpPos.[0] <- tpPos.[0] + rlen
-                        p <- runEnd
-                if ok && p < srcLen then
-                    let b = src.[p]
-                    if b = 34 then
-                        p <- p + 1
-                        doneStr <- true
-                    elif b = 92 then
-                        pRef.[0] <- p + 1
-                        ok <- jsonDecodeEscape src srcLen pRef textPool tpPos meta
-                        p <- pRef.[0]
-                    else
-                        meta.[2] <- FD_ERR_SYNTAX
-                        meta.[3] <- p
-                        ok <- false
-            if ok && doneStr then
-                meta.[1] <- tpPos.[0]
-                scratch.[1] <- dstStart
-                scratch.[2] <- tpPos.[0] - dstStart
-                scratch.[0] <- p
-                true
-            else
-                if meta.[2] = FD_OK then
-                    meta.[2] <- FD_ERR_EOF
-                    meta.[3] <- p
-                false
+            jsonDecodeStringEscaped src srcLen p0 scratch textPool tpPos pRef meta 0
+
+/// Parse JSON quoted string starting at `"` (`scratch.[0]`) in borrowed mode:
+/// unescaped strings borrow directly from `src` (0 copy, offset in `[0..srcLen]`);
+/// escaped strings decode into `escPool` at encoded offset `(srcLen + 1) + escOff`.
+let jsonParseStringBorrowed (src: int array) (srcLen: int) (scratch: int array) (escPool: int array) (tpPos: int array) (pRef: int array) (meta: int array) : bool =
+    require (scratch.Length >= 6 && tpPos.Length >= 1 && pRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
+    let startQ = scratch.[0]
+    if startQ < 0 || startQ >= srcLen || src.[startQ] <> 34 then
+        meta.[2] <- FD_ERR_SYNTAX
+        meta.[3] <- startQ
+        false
+    else
+        let p0 = startQ + 1
+        let plainEnd = fdScanJsonPlainRun src p0 srcLen
+        if plainEnd < srcLen && src.[plainEnd] = 34 then
+            // Zero-copy borrowed slice in `src`
+            scratch.[1] <- p0
+            scratch.[2] <- plainEnd - p0
+            scratch.[0] <- plainEnd + 1
+            true
+        else
+            jsonDecodeStringEscaped src srcLen p0 scratch escPool tpPos pRef meta (srcLen + 1)
 
 /// Skip contiguous ASCII digits `[0-9]*` from `startPos` within `[0 .. srcLen)` — PHG-inferred 32/16-wide byte SIMD!
 let jsonSkipDigits (src: int array) (startPos: int) (srcLen: int) : int =
@@ -274,8 +358,8 @@ let jsonScanNumber (src: int array) (startPos: int) (srcLen: int) : int =
         numOk <- false
     if numOk && p > startPos && 0 <= p && p <= srcLen then p else -1
 
-let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (nodes: JsonNodeSoA) (textPool: int array) (meta: int array) (depth: int) : int =
-    require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= JSON_MAX_DEPTH)
+let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (nodes: JsonNodeSoA) (textPool: int array) (tpPos: int array) (pRef: int array) (meta: int array) (depth: int) : int =
+    require (scratch.Length >= 6 && tpPos.Length >= 1 && pRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= JSON_MAX_DEPTH)
     decreases (JSON_MAX_DEPTH - depth)
     if depth >= JSON_MAX_DEPTH then
         meta.[2] <- FD_ERR_DEPTH
@@ -292,7 +376,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
         else
             let b = src.[p0]
             if b = 34 then
-                if jsonParseStringFast src srcLen scratch textPool meta then
+                if jsonParseStringFast src srcLen scratch textPool tpPos pRef meta then
                     jsonAllocNode nodes meta JSON_STRING scratch.[1] scratch.[2]
                 else -1
             elif b = 123 then
@@ -316,7 +400,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                             let pk0 = scratch.[0]
                             let pk = if pk0 >= 0 && pk0 < srcLen && src.[pk0] > 32 then pk0 else fdSkipWs src pk0 srcLen
                             scratch.[0] <- pk
-                            if not (jsonParseStringFast src srcLen scratch textPool meta) then
+                            if not (jsonParseStringFast src srcLen scratch textPool tpPos pRef meta) then
                                 ok <- false
                             else
                                 let kOff = scratch.[1]
@@ -329,7 +413,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                                     ok <- false
                                 else
                                     scratch.[0] <- pc + 1
-                                    let valId = jsonParseValue src srcLen scratch nodes textPool meta (depth + 1)
+                                    let valId = jsonParseValue src srcLen scratch nodes textPool tpPos pRef meta (depth + 1)
                                     if valId < 0 || valId >= nodes.Kind.Length then
                                         ok <- false
                                     else
@@ -374,7 +458,7 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                         let mutable ok = true
                         let mutable cont = true
                         while ok && cont do
-                            let elemId = jsonParseValue src srcLen scratch nodes textPool meta (depth + 1)
+                            let elemId = jsonParseValue src srcLen scratch nodes textPool tpPos pRef meta (depth + 1)
                             if elemId < 0 || elemId >= nodes.Kind.Length then
                                 ok <- false
                             else
@@ -409,7 +493,6 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                 scratch.[0] <- p0 + 4
                 jsonAllocNode nodes meta JSON_NULL 0 0
             elif b = 45 || fdIsDigit b then
-                // Single-pass RFC 8259 number scan + validation (exact token spelling preserved!)
                 let pEnd = if p0 >= 0 && p0 < srcLen then jsonScanNumber src p0 srcLen else -1
                 if pEnd < 0 then
                     meta.[2] <- FD_ERR_INVALID_NUMBER
@@ -418,8 +501,9 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                 else
                     let nlen = pEnd - p0
                     let dstOff = meta.[1]
-                    if dstOff + nlen > textPool.Length then
+                    if dstOff < 0 || dstOff > textPool.Length || nlen > textPool.Length - dstOff then
                         meta.[2] <- FD_ERR_OVERFLOW
+                        meta.[3] <- p0
                         -1
                     else
                         Array.blit src p0 textPool dstOff nlen
@@ -431,28 +515,405 @@ let rec jsonParseValue (src: int array) (srcLen: int) (scratch: int array) (node
                 meta.[3] <- p0
                 -1
 
-/// Parse complete RFC 8259 JSON document from `src.[0 .. srcLen - 1]`. Returns `FD_OK` (0) on success (`meta.[4]` = root node id).
+/// Parse complete RFC 8259 JSON document from `src.[0 .. srcLen - 1]` into `nodes` + `textPool`.
+/// Returns `FD_OK` (0) on success (`meta.[4]` = root node id).
 let jsonParseBytes (src: int array) (srcLen: int) (nodes: JsonNodeSoA) (textPool: int array) (meta: int array) : int =
     require (meta.Length >= 8)
-    let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     jsonReset meta
-    let scratch : int array = Array.zeroCreate 6
-    scratch.[0] <- 0
-    let rootId = jsonParseValue src safeLen scratch nodes textPool meta 0
-    if rootId < 0 then
-        if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
-        meta.[2]
+    if srcLen < 0 || srcLen > src.Length then
+        meta.[2] <- FD_ERR_CORRUPT
+        meta.[3] <- srcLen
+        FD_ERR_CORRUPT
     else
-        let pEnd = fdSkipWs src scratch.[0] safeLen
-        if pEnd <> safeLen then
-            meta.[2] <- FD_ERR_SYNTAX
-            meta.[3] <- pEnd
-            FD_ERR_SYNTAX
+        meta.[5] <- srcLen
+        let scratch : int array = Array.zeroCreate 6
+        let tpPos : int array = Array.zeroCreate 1
+        let pRef : int array = Array.zeroCreate 1
+        scratch.[0] <- 0
+        let rootId = jsonParseValue src srcLen scratch nodes textPool tpPos pRef meta 0
+        if rootId < 0 then
+            if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
+            meta.[2]
         else
-            meta.[4] <- rootId
-            FD_OK
+            let pEnd = fdSkipWs src scratch.[0] srcLen
+            if pEnd <> srcLen then
+                meta.[2] <- FD_ERR_SYNTAX
+                meta.[3] <- pEnd
+                FD_ERR_SYNTAX
+            else
+                meta.[4] <- rootId
+                FD_OK
 
-/// Query helpers over parsed JSON arena
+let rec jsonParseValueBorrowed (src: int array) (srcLen: int) (scratch: int array) (nodes: JsonNodeSoA) (spans: JsonSpanSoA) (escPool: int array) (tpPos: int array) (pRef: int array) (meta: int array) (depth: int) : int =
+    require (scratch.Length >= 6 && tpPos.Length >= 1 && pRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length && depth >= 0 && depth <= JSON_MAX_DEPTH)
+    decreases (JSON_MAX_DEPTH - depth)
+    if depth >= JSON_MAX_DEPTH then
+        meta.[2] <- FD_ERR_DEPTH
+        meta.[3] <- scratch.[0]
+        -1
+    else
+        let pCur = scratch.[0]
+        let p0 = if pCur >= 0 && pCur < srcLen && src.[pCur] > 32 then pCur else fdSkipWs src pCur srcLen
+        scratch.[0] <- p0
+        if p0 >= srcLen then
+            meta.[2] <- FD_ERR_EOF
+            meta.[3] <- p0
+            -1
+        else
+            let b = src.[p0]
+            if b = 34 then
+                if jsonParseStringBorrowed src srcLen scratch escPool tpPos pRef meta then
+                    let sid = jsonAllocNode nodes meta JSON_STRING scratch.[1] scratch.[2]
+                    if sid >= 0 && sid < spans.SpanOff.Length then
+                        spans.SpanOff.[sid] <- p0
+                        spans.SpanLen.[sid] <- scratch.[0] - p0
+                        sid
+                    else
+                        if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                        -1
+                else -1
+            elif b = 123 then
+                let objId = jsonAllocNode nodes meta JSON_OBJECT (-1) 0
+                if objId < 0 || objId >= spans.SpanOff.Length then
+                    if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                    -1
+                else
+                    let pAfterL = p0 + 1
+                    let p1 = if pAfterL < srcLen && src.[pAfterL] > 32 then pAfterL else fdSkipWs src pAfterL srcLen
+                    scratch.[0] <- p1
+                    if p1 < srcLen && src.[p1] = 125 then
+                        scratch.[0] <- p1 + 1
+                        spans.SpanOff.[objId] <- p0
+                        spans.SpanLen.[objId] <- (p1 + 1) - p0
+                        objId
+                    else
+                        let mutable firstId = -1
+                        let mutable lastId = -1
+                        let mutable cnt = 0
+                        let mutable ok = true
+                        let mutable cont = true
+                        while ok && cont do
+                            let pk0 = scratch.[0]
+                            let pk = if pk0 >= 0 && pk0 < srcLen && src.[pk0] > 32 then pk0 else fdSkipWs src pk0 srcLen
+                            scratch.[0] <- pk
+                            if not (jsonParseStringBorrowed src srcLen scratch escPool tpPos pRef meta) then
+                                ok <- false
+                            else
+                                let kOff = scratch.[1]
+                                let kLen = scratch.[2]
+                                let pc0 = scratch.[0]
+                                let pc = if pc0 >= 0 && pc0 < srcLen && src.[pc0] > 32 then pc0 else fdSkipWs src pc0 srcLen
+                                if pc >= srcLen || src.[pc] <> 58 then
+                                    meta.[2] <- FD_ERR_SYNTAX
+                                    meta.[3] <- pc
+                                    ok <- false
+                                else
+                                    scratch.[0] <- pc + 1
+                                    let valId = jsonParseValueBorrowed src srcLen scratch nodes spans escPool tpPos pRef meta (depth + 1)
+                                    if valId < 0 || valId >= nodes.Kind.Length then
+                                        ok <- false
+                                    else
+                                        nodes.KeyOff.[valId] <- kOff
+                                        nodes.KeyLen.[valId] <- kLen
+                                        nodes.NextSib.[valId] <- -1
+                                        if firstId < 0 then firstId <- valId
+                                        elif lastId >= 0 && lastId < nodes.NextSib.Length then nodes.NextSib.[lastId] <- valId
+                                        lastId <- valId
+                                        cnt <- cnt + 1
+                                        let pn0 = scratch.[0]
+                                        let pn = if pn0 >= 0 && pn0 < srcLen && src.[pn0] > 32 then pn0 else fdSkipWs src pn0 srcLen
+                                        if pn < srcLen && src.[pn] = 44 then
+                                            scratch.[0] <- pn + 1
+                                        elif pn < srcLen && src.[pn] = 125 then
+                                            scratch.[0] <- pn + 1
+                                            cont <- false
+                                        else
+                                            meta.[2] <- FD_ERR_SYNTAX
+                                            meta.[3] <- pn
+                                            ok <- false
+                        if ok then
+                            nodes.Data0.[objId] <- firstId
+                            nodes.Data1.[objId] <- cnt
+                            spans.SpanOff.[objId] <- p0
+                            spans.SpanLen.[objId] <- scratch.[0] - p0
+                            objId
+                        else -1
+            elif b = 91 then
+                let arrId = jsonAllocNode nodes meta JSON_ARRAY (-1) 0
+                if arrId < 0 || arrId >= spans.SpanOff.Length then
+                    if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                    -1
+                else
+                    let pAfterB = p0 + 1
+                    let p1 = if pAfterB < srcLen && src.[pAfterB] > 32 then pAfterB else fdSkipWs src pAfterB srcLen
+                    scratch.[0] <- p1
+                    if p1 < srcLen && src.[p1] = 93 then
+                        scratch.[0] <- p1 + 1
+                        spans.SpanOff.[arrId] <- p0
+                        spans.SpanLen.[arrId] <- (p1 + 1) - p0
+                        arrId
+                    else
+                        let mutable firstId = -1
+                        let mutable lastId = -1
+                        let mutable cnt = 0
+                        let mutable ok = true
+                        let mutable cont = true
+                        while ok && cont do
+                            let elemId = jsonParseValueBorrowed src srcLen scratch nodes spans escPool tpPos pRef meta (depth + 1)
+                            if elemId < 0 || elemId >= nodes.Kind.Length then
+                                ok <- false
+                            else
+                                nodes.NextSib.[elemId] <- -1
+                                if firstId < 0 then firstId <- elemId
+                                elif lastId >= 0 && lastId < nodes.NextSib.Length then nodes.NextSib.[lastId] <- elemId
+                                lastId <- elemId
+                                cnt <- cnt + 1
+                                let pn0 = scratch.[0]
+                                let pn = if pn0 >= 0 && pn0 < srcLen && src.[pn0] > 32 then pn0 else fdSkipWs src pn0 srcLen
+                                if pn < srcLen && src.[pn] = 44 then
+                                    scratch.[0] <- pn + 1
+                                elif pn < srcLen && src.[pn] = 93 then
+                                    scratch.[0] <- pn + 1
+                                    cont <- false
+                                else
+                                    meta.[2] <- FD_ERR_SYNTAX
+                                    meta.[3] <- pn
+                                    ok <- false
+                        if ok then
+                            nodes.Data0.[arrId] <- firstId
+                            nodes.Data1.[arrId] <- cnt
+                            spans.SpanOff.[arrId] <- p0
+                            spans.SpanLen.[arrId] <- scratch.[0] - p0
+                            arrId
+                        else -1
+            elif b = 116 && p0 + 4 <= srcLen && src.[p0 + 1] = 114 && src.[p0 + 2] = 117 && src.[p0 + 3] = 101 then
+                scratch.[0] <- p0 + 4
+                let bid = jsonAllocNode nodes meta JSON_BOOL 1 0
+                if bid >= 0 && bid < spans.SpanOff.Length then
+                    spans.SpanOff.[bid] <- p0
+                    spans.SpanLen.[bid] <- 4
+                    bid
+                else
+                    if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                    -1
+            elif b = 102 && p0 + 5 <= srcLen && src.[p0 + 1] = 97 && src.[p0 + 2] = 108 && src.[p0 + 3] = 115 && src.[p0 + 4] = 101 then
+                scratch.[0] <- p0 + 5
+                let bid = jsonAllocNode nodes meta JSON_BOOL 0 0
+                if bid >= 0 && bid < spans.SpanOff.Length then
+                    spans.SpanOff.[bid] <- p0
+                    spans.SpanLen.[bid] <- 5
+                    bid
+                else
+                    if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                    -1
+            elif b = 110 && p0 + 4 <= srcLen && src.[p0 + 1] = 117 && src.[p0 + 2] = 108 && src.[p0 + 3] = 108 then
+                scratch.[0] <- p0 + 4
+                let nid = jsonAllocNode nodes meta JSON_NULL 0 0
+                if nid >= 0 && nid < spans.SpanOff.Length then
+                    spans.SpanOff.[nid] <- p0
+                    spans.SpanLen.[nid] <- 4
+                    nid
+                else
+                    if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                    -1
+            elif b = 45 || fdIsDigit b then
+                let pEnd = if p0 >= 0 && p0 < srcLen then jsonScanNumber src p0 srcLen else -1
+                if pEnd < 0 then
+                    meta.[2] <- FD_ERR_INVALID_NUMBER
+                    meta.[3] <- p0
+                    -1
+                else
+                    let nlen = pEnd - p0
+                    scratch.[0] <- pEnd
+                    let nid = jsonAllocNode nodes meta JSON_NUM_LIT p0 nlen
+                    if nid >= 0 && nid < spans.SpanOff.Length then
+                        spans.SpanOff.[nid] <- p0
+                        spans.SpanLen.[nid] <- nlen
+                        nid
+                    else
+                        if meta.[2] = FD_OK then meta.[2] <- FD_ERR_OVERFLOW
+                        -1
+            else
+                meta.[2] <- FD_ERR_SYNTAX
+                meta.[3] <- p0
+                -1
+
+/// Parse complete RFC 8259 JSON document in byte-dense borrowed mode:
+/// - Unescaped strings, unescaped keys, and all numeric lexemes borrow directly from `src` (0 copy)
+/// - Escaped strings decode into compact `escPool` at encoded offset `(srcLen + 1) + escOff`
+/// - Every node records its exact raw byte span `[SpanOff .. SpanOff + SpanLen)` in `spans`
+/// Returns `FD_OK` (0) on success (`meta.[4]` = root id, `meta.[1]` = `escPool` bytes used, `meta.[5]` = `srcLen`).
+let jsonParseBorrowed (src: int array) (srcLen: int) (nodes: JsonNodeSoA) (spans: JsonSpanSoA) (escPool: int array) (meta: int array) : int =
+    require (meta.Length >= 8)
+    jsonReset meta
+    if srcLen < 0 || srcLen > src.Length then
+        meta.[2] <- FD_ERR_CORRUPT
+        meta.[3] <- srcLen
+        FD_ERR_CORRUPT
+    else
+        meta.[5] <- srcLen
+        if spans.SpanOff.Length < nodes.Kind.Length then
+            meta.[2] <- FD_ERR_OVERFLOW
+            FD_ERR_OVERFLOW
+        else
+            let scratch : int array = Array.zeroCreate 6
+            let tpPos : int array = Array.zeroCreate 1
+            let pRef : int array = Array.zeroCreate 1
+            scratch.[0] <- 0
+            let rootId = jsonParseValueBorrowed src srcLen scratch nodes spans escPool tpPos pRef meta 0
+            if rootId < 0 then
+                if meta.[2] = FD_OK then meta.[2] <- FD_ERR_SYNTAX
+                meta.[2]
+            else
+                let pEnd = fdSkipWs src scratch.[0] srcLen
+                if pEnd <> srcLen then
+                    meta.[2] <- FD_ERR_SYNTAX
+                    meta.[3] <- pEnd
+                    FD_ERR_SYNTAX
+                else
+                    meta.[4] <- rootId
+                    FD_OK
+
+// =========================================================================
+// Checked O(1)-per-step Child Cursor (`JsonChildCursor`)
+// =========================================================================
+
+/// Begin a checked O(1)-per-step child cursor strictly bounded by live `nodeCount <= nodes.Kind.Length`.
+let jsonChildrenBeginBounded (nodes: JsonNodeSoA) (nodeCount: int) (containerId: int) : JsonChildCursor =
+    let physCap = nodes.Kind.Length
+    let cap = if nodeCount < 0 then -1 elif nodeCount <= physCap then nodeCount else -1
+    let st : int array = Array.zeroCreate 5
+    st.[0] <- containerId
+    st.[1] <- -1
+    st.[2] <- 0
+    st.[3] <- if cap >= 0 then cap else 0
+    st.[4] <- FD_ERR_CORRUPT
+    if cap > 0 && containerId >= 0 && containerId < cap then
+        let k = nodes.Kind.[containerId]
+        if k = JSON_OBJECT || k = JSON_ARRAY then
+            let cnt = nodes.Data1.[containerId]
+            let first = nodes.Data0.[containerId]
+            if cnt = 0 then
+                if first = -1 then
+                    st.[4] <- FD_OK
+            elif cnt > 0 && cnt <= cap then
+                if first >= 0 && first < cap && first <> containerId then
+                    st.[1] <- first
+                    st.[2] <- cnt
+                    st.[4] <- FD_OK
+    { State = st }
+
+let jsonChildrenBegin (nodes: JsonNodeSoA) (containerId: int) : JsonChildCursor =
+    jsonChildrenBeginBounded nodes nodes.Kind.Length containerId
+
+let jsonCursorHasNext (c: JsonChildCursor) : bool =
+    c.State.Length >= 5 && c.State.[4] = FD_OK && c.State.[2] > 0 && c.State.[1] >= 0
+
+let jsonCursorCurrent (c: JsonChildCursor) : int =
+    if c.State.Length >= 5 && c.State.[4] = FD_OK && c.State.[2] > 0 then c.State.[1] else -1
+
+let jsonCursorErr (c: JsonChildCursor) : int =
+    if c.State.Length >= 5 then c.State.[4] else FD_ERR_CORRUPT
+
+let jsonChildrenNext (nodes: JsonNodeSoA) (c: JsonChildCursor) : JsonChildCursor =
+    if c.State.Length < 5 then c
+    elif c.State.[4] <> FD_OK then c
+    elif c.State.[2] <= 0 || c.State.[1] < 0 then
+        c.State.[1] <- -1
+        c.State.[2] <- 0
+        c
+    else
+        let cur = c.State.[1]
+        let cap = c.State.[3]
+        if cur >= cap || cur >= nodes.NextSib.Length then
+            c.State.[1] <- -1
+            c.State.[2] <- 0
+            c.State.[4] <- FD_ERR_CORRUPT
+            c
+        else
+            let nxt = nodes.NextSib.[cur]
+            let rem = c.State.[2] - 1
+            if rem = 0 then
+                c.State.[1] <- -1
+                c.State.[2] <- 0
+                if nxt <> -1 then c.State.[4] <- FD_ERR_CORRUPT
+                c
+            else
+                if nxt < 0 || nxt >= cap || nxt = cur || nxt = c.State.[0] then
+                    c.State.[1] <- -1
+                    c.State.[2] <- 0
+                    c.State.[4] <- FD_ERR_CORRUPT
+                    c
+                else
+                    c.State.[1] <- nxt
+                    c.State.[2] <- rem
+                    c
+
+// =========================================================================
+// Checked Slice Validation & Borrowed-Buffer Helpers
+// =========================================================================
+
+let jsonPoolSliceValidBounded (pool: int array) (poolLen: int) (off: int) (len: int) : bool =
+    poolLen >= 0 && poolLen <= pool.Length && off >= 0 && len >= 0 && off <= poolLen && len <= poolLen - off
+
+let jsonPoolSliceValid (pool: int array) (off: int) (len: int) : bool =
+    jsonPoolSliceValidBounded pool pool.Length off len
+
+let jsonBorrowedSliceValidBounded (src: int array) (srcLen: int) (escPool: int array) (escLen: int) (off: int) (len: int) : bool =
+    if srcLen < 0 || srcLen > src.Length || escLen < 0 || escLen > escPool.Length || off < 0 || len < 0 then false
+    elif off <= srcLen then len <= srcLen - off
+    else
+        let eo = off - (srcLen + 1)
+        eo >= 0 && eo <= escLen && len <= escLen - eo
+
+let jsonBorrowedSliceValid (src: int array) (srcLen: int) (escPool: int array) (off: int) (len: int) : bool =
+    jsonBorrowedSliceValidBounded src srcLen escPool escPool.Length off len
+
+let jsonBorrowedEqStr (src: int array) (srcLen: int) (escPool: int array) (off: int) (len: int) (lit: string) : bool =
+    if not (jsonBorrowedSliceValid src srcLen escPool off len) then false
+    elif off <= srcLen then fdBytesEqStr src off len lit
+    else fdBytesEqStr escPool (off - (srcLen + 1)) len lit
+
+let jsonBorrowedEqSlice (src: int array) (srcLen: int) (escPool: int array) (off: int) (len: int) (needle: int array) (nOff: int) (nLen: int) : bool =
+    if not (jsonBorrowedSliceValid src srcLen escPool off len) then false
+    elif off <= srcLen then fdBytesEq src off len needle nOff nLen
+    else fdBytesEq escPool (off - (srcLen + 1)) len needle nOff nLen
+
+let jsonBorrowedEqKey (src: int array) (srcLen: int) (escPool: int array) (aOff: int) (aLen: int) (bOff: int) (bLen: int) : bool =
+    if aLen <> bLen || not (jsonBorrowedSliceValid src srcLen escPool aOff aLen) || not (jsonBorrowedSliceValid src srcLen escPool bOff bLen) then false
+    elif aOff <= srcLen then
+        if bOff <= srcLen then fdBytesEq src aOff aLen src bOff bLen
+        else fdBytesEq src aOff aLen escPool (bOff - (srcLen + 1)) bLen
+    else
+        let aeo = aOff - (srcLen + 1)
+        if bOff <= srcLen then fdBytesEq escPool aeo aLen src bOff bLen
+        else fdBytesEq escPool aeo aLen escPool (bOff - (srcLen + 1)) bLen
+
+let jsonBorrowedFnv1a (src: int array) (srcLen: int) (escPool: int array) (off: int) (len: int) : int =
+    if not (jsonBorrowedSliceValid src srcLen escPool off len) then -3750763034362895579
+    elif off <= srcLen then fdFnv1aSlice src off len
+    else fdFnv1aSlice escPool (off - (srcLen + 1)) len
+
+let jsonFnv1aStr (s: string) : int =
+    let n = s.Length
+    let mutable h = -3750763034362895579
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        h <- (h ^^^ (int s.[i] &&& 255)) * 1099511628211
+        i <- i + 1
+    h
+
+let jsonBorrowedToStr (src: int array) (srcLen: int) (escPool: int array) (off: int) (len: int) : string =
+    if not (jsonBorrowedSliceValid src srcLen escPool off len) then ""
+    elif off <= srcLen then fdSliceToStr src off len
+    else fdSliceToStr escPool (off - (srcLen + 1)) len
+
+// =========================================================================
+// Query Helpers (Checked + Legacy Signatures Preserved)
+// =========================================================================
+
 let jsonKind (nodes: JsonNodeSoA) (id: int) : int =
     if id >= 0 && id < nodes.Kind.Length then nodes.Kind.[id] else -1
 
@@ -462,41 +923,104 @@ let jsonCount (nodes: JsonNodeSoA) (id: int) : int =
         if k = JSON_OBJECT || k = JSON_ARRAY then nodes.Data1.[id] else 0
     else 0
 
+/// Checked object property lookup over `textPool` (unbounded sibling count via `JsonChildCursor`).
+/// Returns member node ID (`>= 0`), `FD_ERR_NOT_FOUND` (`-12`), or `FD_ERR_CORRUPT` (`-10`).
+let jsonPropChecked (nodes: JsonNodeSoA) (textPool: int array) (objId: int) (key: string) : int =
+    if objId < 0 || objId >= nodes.Kind.Length || nodes.Kind.[objId] <> JSON_OBJECT then FD_ERR_CORRUPT
+    else
+        let mutable cur = jsonChildrenBegin nodes objId
+        let mutable result = FD_ERR_NOT_FOUND
+        while result = FD_ERR_NOT_FOUND && jsonCursorHasNext cur do
+            let cid = jsonCursorCurrent cur
+            let kOff = nodes.KeyOff.[cid]
+            let kLen = nodes.KeyLen.[cid]
+            if not (jsonPoolSliceValid textPool kOff kLen) then
+                result <- FD_ERR_CORRUPT
+            elif fdBytesEqStr textPool kOff kLen key then
+                result <- cid
+            else
+                cur <- jsonChildrenNext nodes cur
+        if result = FD_ERR_NOT_FOUND && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+        else result
+
+/// Checked object property lookup over borrowed `(src, srcLen, escPool)`.
+let jsonBorrowedPropChecked (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (objId: int) (key: string) : int =
+    if objId < 0 || objId >= nodes.Kind.Length || nodes.Kind.[objId] <> JSON_OBJECT then FD_ERR_CORRUPT
+    else
+        let mutable cur = jsonChildrenBegin nodes objId
+        let mutable result = FD_ERR_NOT_FOUND
+        while result = FD_ERR_NOT_FOUND && jsonCursorHasNext cur do
+            let cid = jsonCursorCurrent cur
+            let kOff = nodes.KeyOff.[cid]
+            let kLen = nodes.KeyLen.[cid]
+            if not (jsonBorrowedSliceValid src srcLen escPool kOff kLen) then
+                result <- FD_ERR_CORRUPT
+            elif jsonBorrowedEqStr src srcLen escPool kOff kLen key then
+                result <- cid
+            else
+                cur <- jsonChildrenNext nodes cur
+        if result = FD_ERR_NOT_FOUND && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+        else result
+
+/// Legacy-signature property lookup (unbounded, delegates to `jsonPropChecked`).
+/// Returns member node ID (`>= 0`), `-1` if missing or invalid container, or `FD_ERR_CORRUPT` (`-10`) on arena corruption.
 let jsonProp (nodes: JsonNodeSoA) (textPool: int array) (objId: int) (key: string) : int =
     if objId < 0 || objId >= nodes.Kind.Length || nodes.Kind.[objId] <> JSON_OBJECT then -1
     else
-        let mutable cur = nodes.Data0.[objId]
-        let mutable found = -1
-        let mutable guard = 0
-        while cur >= 0 && found < 0 && guard < 65536 do
-            if cur < nodes.Kind.Length then
-                if fdBytesEqStr textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur] key then
-                    found <- cur
-                else
-                    cur <- nodes.NextSib.[cur]
-            else cur <- -1
-            guard <- guard + 1
-        found
+        let r = jsonPropChecked nodes textPool objId key
+        if r = FD_ERR_NOT_FOUND then -1 else r
+
+/// Checked array element lookup by index via `JsonChildCursor`.
+/// Returns element node ID (`>= 0`), `FD_ERR_NOT_FOUND` (`-12`), or `FD_ERR_CORRUPT` (`-10`).
+let jsonItemChecked (nodes: JsonNodeSoA) (arrId: int) (idx: int) : int =
+    if arrId < 0 || arrId >= nodes.Kind.Length || nodes.Kind.[arrId] <> JSON_ARRAY then FD_ERR_CORRUPT
+    elif idx < 0 then FD_ERR_NOT_FOUND
+    else
+        let mutable cur = jsonChildrenBegin nodes arrId
+        if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+        elif idx >= nodes.Data1.[arrId] then FD_ERR_NOT_FOUND
+        else
+            let mutable i = 0
+            while i < idx && jsonCursorHasNext cur do
+                cur <- jsonChildrenNext nodes cur
+                i <- i + 1
+            if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+            elif jsonCursorHasNext cur then jsonCursorCurrent cur
+            else FD_ERR_NOT_FOUND
 
 let jsonItem (nodes: JsonNodeSoA) (arrId: int) (idx: int) : int =
     if arrId < 0 || idx < 0 || arrId >= nodes.Kind.Length || nodes.Kind.[arrId] <> JSON_ARRAY then -1
     else
-        let mutable cur = nodes.Data0.[arrId]
-        let mutable i = 0
-        while cur >= 0 && i < idx do
-            if cur < nodes.NextSib.Length then cur <- nodes.NextSib.[cur]
-            else cur <- -1
-            i <- i + 1
-        cur
+        let r = jsonItemChecked nodes arrId idx
+        if r = FD_ERR_NOT_FOUND then -1 else r
 
 let jsonAsString (nodes: JsonNodeSoA) (textPool: int array) (id: int) : string =
     if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_STRING then
         fdSliceToStr textPool nodes.Data0.[id] nodes.Data1.[id]
     else ""
 
+let jsonBorrowedAsString (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (id: int) : string =
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_STRING then
+        jsonBorrowedToStr src srcLen escPool nodes.Data0.[id] nodes.Data1.[id]
+    else ""
+
+let jsonBorrowedKeyAsString (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (id: int) : string =
+    if id >= 0 && id < nodes.Kind.Length then
+        jsonBorrowedToStr src srcLen escPool nodes.KeyOff.[id] nodes.KeyLen.[id]
+    else ""
+
 let jsonNumText (nodes: JsonNodeSoA) (textPool: int array) (id: int) : string =
     if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_NUM_LIT then
         fdSliceToStr textPool nodes.Data0.[id] nodes.Data1.[id]
+    else ""
+
+let jsonBorrowedNumText (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (id: int) : string =
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_NUM_LIT && srcLen >= 0 && srcLen <= src.Length then
+        let off = nodes.Data0.[id]
+        let len = nodes.Data1.[id]
+        if off >= 0 && len > 0 && off <= srcLen && len <= srcLen - off then
+            fdSliceToStr src off len
+        else ""
     else ""
 
 let jsonTryAsInt64 (nodes: JsonNodeSoA) (textPool: int array) (id: int) (outVal: int array) : int =
@@ -505,93 +1029,561 @@ let jsonTryAsInt64 (nodes: JsonNodeSoA) (textPool: int array) (id: int) (outVal:
         fdTryParseInt64Slice textPool nodes.Data0.[id] nodes.Data1.[id] outVal
     else 0
 
+let jsonBorrowedTryAsInt64 (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (id: int) (outVal: int array) : int =
+    require (outVal.Length >= 1)
+    if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_NUM_LIT && srcLen >= 0 && srcLen <= src.Length then
+        let off = nodes.Data0.[id]
+        let len = nodes.Data1.[id]
+        if off >= 0 && len > 0 && off <= srcLen && len <= srcLen - off then
+            fdTryParseInt64Slice src off len outVal
+        else 0
+    else 0
+
 let jsonAsBool (nodes: JsonNodeSoA) (id: int) : int =
     if id >= 0 && id < nodes.Kind.Length && nodes.Kind.[id] = JSON_BOOL then
         nodes.Data0.[id]
     else -1
 
+/// Retrieve exact raw UTF-8 source byte span `[outSpan.[0] .. outSpan.[0] + outSpan.[1])` for any node
+/// parsed by `jsonParseBorrowed` (e.g., opaque `PreservedJson` or raw numeric lexemes).
+let jsonBorrowedRawSpan (spans: JsonSpanSoA) (srcLen: int) (id: int) (outSpan: int array) : int =
+    require (outSpan.Length >= 2)
+    if id < 0 || id >= spans.SpanOff.Length || srcLen < 0 then FD_ERR_CORRUPT
+    else
+        let off = spans.SpanOff.[id]
+        let len = spans.SpanLen.[id]
+        if off < 0 || len <= 0 || off > srcLen || len > srcLen - off then FD_ERR_CORRUPT
+        else
+            outSpan.[0] <- off
+            outSpan.[1] <- len
+            FD_OK
+
+/// Live-bounded raw span accessor: rejects stale node IDs `>= meta.[0]` after arena reuse.
+let jsonBorrowedRawSpanMeta (spans: JsonSpanSoA) (meta: int array) (id: int) (outSpan: int array) : int =
+    require (meta.Length >= 8 && outSpan.Length >= 2)
+    let nodeCnt = meta.[0]
+    let srcLen = meta.[5]
+    if nodeCnt < 0 || nodeCnt > spans.SpanOff.Length || id < 0 || id >= nodeCnt || srcLen < 0 then FD_ERR_CORRUPT
+    else jsonBorrowedRawSpan spans srcLen id outSpan
+
 // =========================================================================
-// RFC 8259 Compact JSON Serializer
+// Open-Addressed Object Key Index (`JsonObjIndex`) — O(1) expected lookup
 // =========================================================================
 
-let jsonEmitEscapedBytes (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
-    require (pos.Length >= 1)
-    fdEmitByte out pos 34
-    if off >= 0 && len > 0 && off + len <= src.Length then
-        let lim = off + len
-        if lim >= 0 && lim <= src.Length then
-            let mutable p = if off < 0 then 0 elif off <= lim then off else lim
-            while p < lim do
-                invariant (0 <= p && p <= lim)
-                decreases (lim - p)
-                let runEnd = fdScanJsonPlainRun src p lim
-                let safeEnd = if runEnd < p then p elif runEnd <= lim then runEnd else lim
-                if safeEnd > p then
-                    fdEmitSlice out pos src p (safeEnd - p)
-                    p <- safeEnd
-                else
-                    let b = src.[p]
-                    if b = 34 then fdEmitStr out pos "\\\""
-                    elif b = 92 then fdEmitStr out pos "\\\\"
-                    elif b = 8 then fdEmitStr out pos "\\b"
-                    elif b = 12 then fdEmitStr out pos "\\f"
-                    elif b = 10 then fdEmitStr out pos "\\n"
-                    elif b = 13 then fdEmitStr out pos "\\r"
-                    elif b = 9 then fdEmitStr out pos "\\t"
-                    elif b < 32 then
-                        fdEmitStr out pos "\\u00"
-                        let hi = (b >>> 4) &&& 15
-                        let lo = b &&& 15
-                        fdEmitByte out pos (if hi < 10 then 48 + hi else 87 + hi)
-                        fdEmitByte out pos (if lo < 10 then 48 + lo else 87 + lo)
+let jsonObjIndexError (objId: int) (errCode: int) : JsonObjIndex =
+    let a = Arena.create 24
+    let s : View<int> = Arena.alloc a 1
+    let h : View<int> = Arena.alloc a 1
+    s.[0] <- -1
+    h.[0] <- 0
+    { ObjId = objId; Slots = s; Hashes = h; Mask = 0; Count = 0; NodeCount = 0; PoolLen = 0; Err = errCode }
+
+let jsonNextPow2Cap (count: int) : int =
+    if count < 0 || count > 536870912 then -1
+    else
+        let minCap = if count = 0 then 16 else count * 2
+        let mutable cap = 16
+        while cap < minCap && cap < 1073741824 do
+            cap <- cap * 2
+        if cap >= minCap then cap else -1
+
+/// Build an open-addressed key index over a `JSON_OBJECT` backed by `textPool`,
+/// strictly bounded by live `nodeCount <= nodes.Kind.Length` and `poolLen <= textPool.Length`.
+let jsonObjIndexBuildBounded (nodes: JsonNodeSoA) (nodeCount: int) (textPool: int array) (poolLen: int) (objId: int) : JsonObjIndex =
+    if nodeCount < 0 || nodeCount > nodes.Kind.Length || poolLen < 0 || poolLen > textPool.Length || objId < 0 || objId >= nodeCount || nodes.Kind.[objId] <> JSON_OBJECT then
+        jsonObjIndexError objId FD_ERR_CORRUPT
+    else
+        let mutable cur = jsonChildrenBeginBounded nodes nodeCount objId
+        if jsonCursorErr cur <> FD_OK then
+            jsonObjIndexError objId (jsonCursorErr cur)
+        else
+            let cnt = nodes.Data1.[objId]
+            let cap = jsonNextPow2Cap cnt
+            if cap < 16 then
+                jsonObjIndexError objId FD_ERR_OVERFLOW
+            else
+                let a = Arena.create ((cap + 8) * 2 + 16)
+                let slots : View<int> = Arena.alloc a cap
+                let hashes : View<int> = Arena.alloc a cap
+                let mutable zi = 0
+                while zi < cap do
+                    invariant (0 <= zi && zi <= cap)
+                    decreases (cap - zi)
+                    slots.[zi] <- -1
+                    hashes.[zi] <- 0
+                    zi <- zi + 1
+                let mask = cap - 1
+                let mutable inserted = 0
+                let mutable err = FD_OK
+                while err = FD_OK && jsonCursorHasNext cur do
+                    let cid = jsonCursorCurrent cur
+                    let kOff = nodes.KeyOff.[cid]
+                    let kLen = nodes.KeyLen.[cid]
+                    if not (jsonPoolSliceValidBounded textPool poolLen kOff kLen) then
+                        err <- FD_ERR_CORRUPT
                     else
-                        fdEmitByte out pos b
-                    p <- p + 1
-    fdEmitByte out pos 34
+                        let kh = fdFnv1aSlice textPool kOff kLen
+                        let mutable slot = kh &&& mask
+                        let mutable probes = 0
+                        let mutable placed = false
+                        while not placed && probes < cap do
+                            let existing = slots.[slot]
+                            if existing < 0 then
+                                slots.[slot] <- cid
+                                hashes.[slot] <- kh
+                                inserted <- inserted + 1
+                                placed <- true
+                            elif hashes.[slot] = kh && existing < nodeCount && fdBytesEq textPool nodes.KeyOff.[existing] nodes.KeyLen.[existing] textPool kOff kLen then
+                                // First-wins parity with `jsonProp`
+                                placed <- true
+                            else
+                                slot <- (slot + 1) &&& mask
+                                probes <- probes + 1
+                        if not placed then err <- FD_ERR_OVERFLOW
+                        else
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then err <- jsonCursorErr cur
+                if err <> FD_OK then jsonObjIndexError objId err
+                else { ObjId = objId; Slots = slots; Hashes = hashes; Mask = mask; Count = inserted; NodeCount = nodeCount; PoolLen = poolLen; Err = FD_OK }
 
-let rec jsonSerializeNode (nodes: JsonNodeSoA) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =
+/// Build an open-addressed key index over a `JSON_OBJECT` backed by `textPool`,
+/// strictly bounded by live `meta.[0]` (nodeCnt) and `meta.[1]` (poolLen).
+let jsonObjIndexBuild (nodes: JsonNodeSoA) (textPool: int array) (meta: int array) (objId: int) : JsonObjIndex =
+    require (meta.Length >= 8)
+    jsonObjIndexBuildBounded nodes meta.[0] textPool meta.[1] objId
+
+/// Build an open-addressed key index over a `JSON_OBJECT` parsed by `jsonParseBorrowed`,
+/// strictly bounded by live `nodeCount`, `srcLen`, and `escLen`.
+let jsonBorrowedObjIndexBuildBounded (nodes: JsonNodeSoA) (nodeCount: int) (src: int array) (srcLen: int) (escPool: int array) (escLen: int) (objId: int) : JsonObjIndex =
+    if nodeCount < 0 || nodeCount > nodes.Kind.Length || srcLen < 0 || srcLen > src.Length || escLen < 0 || escLen > escPool.Length || objId < 0 || objId >= nodeCount || nodes.Kind.[objId] <> JSON_OBJECT then
+        jsonObjIndexError objId FD_ERR_CORRUPT
+    else
+        let mutable cur = jsonChildrenBeginBounded nodes nodeCount objId
+        if jsonCursorErr cur <> FD_OK then
+            jsonObjIndexError objId (jsonCursorErr cur)
+        else
+            let cnt = nodes.Data1.[objId]
+            let cap = jsonNextPow2Cap cnt
+            if cap < 16 then
+                jsonObjIndexError objId FD_ERR_OVERFLOW
+            else
+                let a = Arena.create ((cap + 8) * 2 + 16)
+                let slots : View<int> = Arena.alloc a cap
+                let hashes : View<int> = Arena.alloc a cap
+                let mutable zi = 0
+                while zi < cap do
+                    invariant (0 <= zi && zi <= cap)
+                    decreases (cap - zi)
+                    slots.[zi] <- -1
+                    hashes.[zi] <- 0
+                    zi <- zi + 1
+                let mask = cap - 1
+                let mutable inserted = 0
+                let mutable err = FD_OK
+                while err = FD_OK && jsonCursorHasNext cur do
+                    let cid = jsonCursorCurrent cur
+                    let kOff = nodes.KeyOff.[cid]
+                    let kLen = nodes.KeyLen.[cid]
+                    if not (jsonBorrowedSliceValidBounded src srcLen escPool escLen kOff kLen) then
+                        err <- FD_ERR_CORRUPT
+                    else
+                        let kh = jsonBorrowedFnv1a src srcLen escPool kOff kLen
+                        let mutable slot = kh &&& mask
+                        let mutable probes = 0
+                        let mutable placed = false
+                        while not placed && probes < cap do
+                            let existing = slots.[slot]
+                            if existing < 0 then
+                                slots.[slot] <- cid
+                                hashes.[slot] <- kh
+                                inserted <- inserted + 1
+                                placed <- true
+                            elif hashes.[slot] = kh && existing < nodeCount && jsonBorrowedEqKey src srcLen escPool nodes.KeyOff.[existing] nodes.KeyLen.[existing] kOff kLen then
+                                // First-wins parity with `jsonProp`
+                                placed <- true
+                            else
+                                slot <- (slot + 1) &&& mask
+                                probes <- probes + 1
+                        if not placed then err <- FD_ERR_OVERFLOW
+                        else
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then err <- jsonCursorErr cur
+                if err <> FD_OK then jsonObjIndexError objId err
+                else { ObjId = objId; Slots = slots; Hashes = hashes; Mask = mask; Count = inserted; NodeCount = nodeCount; PoolLen = escLen; Err = FD_OK }
+
+/// Build an open-addressed key index over a `JSON_OBJECT` parsed by `jsonParseBorrowed`,
+/// strictly bounded by live `meta.[0]` (nodeCnt), `meta.[5]` (srcLen), and `meta.[1]` (escLen).
+let jsonBorrowedObjIndexBuild (nodes: JsonNodeSoA) (src: int array) (escPool: int array) (meta: int array) (objId: int) : JsonObjIndex =
+    require (meta.Length >= 8)
+    jsonBorrowedObjIndexBuildBounded nodes meta.[0] src meta.[5] escPool meta.[1] objId
+
+/// O(1) expected string-key lookup against `JsonObjIndex` (pool mode, enforcing live `NodeCount` and `PoolLen`).
+/// Returns member node ID (`>= 0`), `FD_ERR_NOT_FOUND` (`-12`), or `FD_ERR_CORRUPT` (`-10`).
+let jsonObjIndexFind (idx: JsonObjIndex) (nodes: JsonNodeSoA) (textPool: int array) (key: string) : int =
+    if idx.Err <> FD_OK then idx.Err
+    elif idx.Slots.Length <= 0 || idx.Mask < 0 || idx.Mask >= idx.Slots.Length || idx.NodeCount < 0 || idx.NodeCount > nodes.Kind.Length || idx.PoolLen < 0 || idx.PoolLen > textPool.Length then FD_ERR_CORRUPT
+    else
+        let cap = idx.Slots.Length
+        let kh = jsonFnv1aStr key
+        let mutable slot = kh &&& idx.Mask
+        let mutable probes = 0
+        let mutable res = FD_ERR_NOT_FOUND
+        let mutable doneProbe = false
+        while not doneProbe && probes < cap do
+            let cid = idx.Slots.[slot]
+            if cid < 0 then
+                doneProbe <- true
+            elif cid >= idx.NodeCount then
+                res <- FD_ERR_CORRUPT
+                doneProbe <- true
+            elif idx.Hashes.[slot] = kh then
+                let kOff = nodes.KeyOff.[cid]
+                let kLen = nodes.KeyLen.[cid]
+                if not (jsonPoolSliceValidBounded textPool idx.PoolLen kOff kLen) then
+                    res <- FD_ERR_CORRUPT
+                    doneProbe <- true
+                elif fdBytesEqStr textPool kOff kLen key then
+                    res <- cid
+                    doneProbe <- true
+                else
+                    slot <- (slot + 1) &&& idx.Mask
+                    probes <- probes + 1
+            else
+                slot <- (slot + 1) &&& idx.Mask
+                probes <- probes + 1
+        res
+
+/// Zero-allocation byte-slice lookup against `JsonObjIndex` (pool mode, enforcing live `NodeCount` and `PoolLen`).
+let jsonObjIndexFindSlice (idx: JsonObjIndex) (nodes: JsonNodeSoA) (textPool: int array) (keyBuf: int array) (keyOff: int) (keyLen: int) : int =
+    if idx.Err <> FD_OK then idx.Err
+    elif idx.Slots.Length <= 0 || idx.Mask < 0 || idx.Mask >= idx.Slots.Length || idx.NodeCount < 0 || idx.NodeCount > nodes.Kind.Length || idx.PoolLen < 0 || idx.PoolLen > textPool.Length then FD_ERR_CORRUPT
+    elif not (jsonPoolSliceValid keyBuf keyOff keyLen) then FD_ERR_CORRUPT
+    else
+        let cap = idx.Slots.Length
+        let kh = fdFnv1aSlice keyBuf keyOff keyLen
+        let mutable slot = kh &&& idx.Mask
+        let mutable probes = 0
+        let mutable res = FD_ERR_NOT_FOUND
+        let mutable doneProbe = false
+        while not doneProbe && probes < cap do
+            let cid = idx.Slots.[slot]
+            if cid < 0 then
+                doneProbe <- true
+            elif cid >= idx.NodeCount then
+                res <- FD_ERR_CORRUPT
+                doneProbe <- true
+            elif idx.Hashes.[slot] = kh then
+                let kOff = nodes.KeyOff.[cid]
+                let kLen = nodes.KeyLen.[cid]
+                if not (jsonPoolSliceValidBounded textPool idx.PoolLen kOff kLen) then
+                    res <- FD_ERR_CORRUPT
+                    doneProbe <- true
+                elif fdBytesEq textPool kOff kLen keyBuf keyOff keyLen then
+                    res <- cid
+                    doneProbe <- true
+                else
+                    slot <- (slot + 1) &&& idx.Mask
+                    probes <- probes + 1
+            else
+                slot <- (slot + 1) &&& idx.Mask
+                probes <- probes + 1
+        res
+
+/// O(1) expected string-key lookup against `JsonObjIndex` (borrowed mode, enforcing live `NodeCount` and `PoolLen`).
+let jsonBorrowedObjIndexFind (idx: JsonObjIndex) (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (key: string) : int =
+    if idx.Err <> FD_OK then idx.Err
+    elif idx.Slots.Length <= 0 || idx.Mask < 0 || idx.Mask >= idx.Slots.Length || srcLen < 0 || srcLen > src.Length || idx.NodeCount < 0 || idx.NodeCount > nodes.Kind.Length || idx.PoolLen < 0 || idx.PoolLen > escPool.Length then FD_ERR_CORRUPT
+    else
+        let cap = idx.Slots.Length
+        let kh = jsonFnv1aStr key
+        let mutable slot = kh &&& idx.Mask
+        let mutable probes = 0
+        let mutable res = FD_ERR_NOT_FOUND
+        let mutable doneProbe = false
+        while not doneProbe && probes < cap do
+            let cid = idx.Slots.[slot]
+            if cid < 0 then
+                doneProbe <- true
+            elif cid >= idx.NodeCount then
+                res <- FD_ERR_CORRUPT
+                doneProbe <- true
+            elif idx.Hashes.[slot] = kh then
+                let kOff = nodes.KeyOff.[cid]
+                let kLen = nodes.KeyLen.[cid]
+                if not (jsonBorrowedSliceValidBounded src srcLen escPool idx.PoolLen kOff kLen) then
+                    res <- FD_ERR_CORRUPT
+                    doneProbe <- true
+                elif jsonBorrowedEqStr src srcLen escPool kOff kLen key then
+                    res <- cid
+                    doneProbe <- true
+                else
+                    slot <- (slot + 1) &&& idx.Mask
+                    probes <- probes + 1
+            else
+                slot <- (slot + 1) &&& idx.Mask
+                probes <- probes + 1
+        res
+
+/// Zero-allocation byte-slice lookup against `JsonObjIndex` (borrowed mode, enforcing live `NodeCount` and `PoolLen`).
+let jsonBorrowedObjIndexFindSlice (idx: JsonObjIndex) (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (keyBuf: int array) (keyOff: int) (keyLen: int) : int =
+    if idx.Err <> FD_OK then idx.Err
+    elif idx.Slots.Length <= 0 || idx.Mask < 0 || idx.Mask >= idx.Slots.Length || srcLen < 0 || srcLen > src.Length || idx.NodeCount < 0 || idx.NodeCount > nodes.Kind.Length || idx.PoolLen < 0 || idx.PoolLen > escPool.Length then FD_ERR_CORRUPT
+    elif not (jsonPoolSliceValid keyBuf keyOff keyLen) then FD_ERR_CORRUPT
+    else
+        let cap = idx.Slots.Length
+        let kh = fdFnv1aSlice keyBuf keyOff keyLen
+        let mutable slot = kh &&& idx.Mask
+        let mutable probes = 0
+        let mutable res = FD_ERR_NOT_FOUND
+        let mutable doneProbe = false
+        while not doneProbe && probes < cap do
+            let cid = idx.Slots.[slot]
+            if cid < 0 then
+                doneProbe <- true
+            elif cid >= idx.NodeCount then
+                res <- FD_ERR_CORRUPT
+                doneProbe <- true
+            elif idx.Hashes.[slot] = kh then
+                let kOff = nodes.KeyOff.[cid]
+                let kLen = nodes.KeyLen.[cid]
+                if not (jsonBorrowedSliceValidBounded src srcLen escPool idx.PoolLen kOff kLen) then
+                    res <- FD_ERR_CORRUPT
+                    doneProbe <- true
+                elif jsonBorrowedEqSlice src srcLen escPool kOff kLen keyBuf keyOff keyLen then
+                    res <- cid
+                    doneProbe <- true
+                else
+                    slot <- (slot + 1) &&& idx.Mask
+                    probes <- probes + 1
+            else
+                slot <- (slot + 1) &&& idx.Mask
+                probes <- probes + 1
+        res
+
+// =========================================================================
+// Fail-Closed RFC 8259 Compact JSON Serializer (Pool + Borrowed Modes)
+// =========================================================================
+
+let jsonTryEmitEscapedBytes (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : int =
+    require (pos.Length >= 1)
+    if off < 0 || len < 0 || off > src.Length || len > src.Length - off then FD_ERR_CORRUPT
+    else
+        let mutable rc = fdTryEmitByte out pos 34
+        if rc = FD_OK && len > 0 then
+            let lim = off + len
+            if lim >= 0 && lim <= src.Length then
+                let mutable p = if off < 0 then 0 elif off <= lim then off else lim
+                while rc = FD_OK && p < lim do
+                    invariant (0 <= p && p <= lim)
+                    decreases (lim - p)
+                    let runEnd = fdScanJsonPlainRun src p lim
+                    let safeEnd = if runEnd < p then p elif runEnd <= lim then runEnd else lim
+                    if safeEnd > p then
+                        rc <- fdTryEmitSlice out pos src p (safeEnd - p)
+                        p <- safeEnd
+                    else
+                        let b = src.[p]
+                        if b = 34 then rc <- fdTryEmitStr out pos "\\\""
+                        elif b = 92 then rc <- fdTryEmitStr out pos "\\\\"
+                        elif b = 8 then rc <- fdTryEmitStr out pos "\\b"
+                        elif b = 12 then rc <- fdTryEmitStr out pos "\\f"
+                        elif b = 10 then rc <- fdTryEmitStr out pos "\\n"
+                        elif b = 13 then rc <- fdTryEmitStr out pos "\\r"
+                        elif b = 9 then rc <- fdTryEmitStr out pos "\\t"
+                        elif b < 32 then
+                            rc <- fdTryEmitStr out pos "\\u00"
+                            if rc = FD_OK then
+                                let hi = (b >>> 4) &&& 15
+                                let lo = b &&& 15
+                                rc <- fdTryEmitByte out pos (if hi < 10 then 48 + hi else 87 + hi)
+                                if rc = FD_OK then
+                                    rc <- fdTryEmitByte out pos (if lo < 10 then 48 + lo else 87 + lo)
+                        else
+                            rc <- fdTryEmitByte out pos b
+                        p <- p + 1
+        if rc = FD_OK then fdTryEmitByte out pos 34 else rc
+
+let jsonBorrowedTryEmitEscapedBounded (out: int array) (pos: int array) (src: int array) (srcLen: int) (escPool: int array) (escLen: int) (off: int) (len: int) : int =
+    require (pos.Length >= 1)
+    if not (jsonBorrowedSliceValidBounded src srcLen escPool escLen off len) then FD_ERR_CORRUPT
+    elif off <= srcLen then jsonTryEmitEscapedBytes out pos src off len
+    else jsonTryEmitEscapedBytes out pos escPool (off - (srcLen + 1)) len
+
+let rec jsonSerializeNodeCheckedBounded (nodes: JsonNodeSoA) (nodeCount: int) (textPool: int array) (poolLen: int) (id: int) (out: int array) (pos: int array) (depth: int) : int =
     require (pos.Length >= 1 && depth >= 0 && depth <= JSON_MAX_DEPTH)
     decreases (JSON_MAX_DEPTH - depth)
-    if id >= 0 && depth < JSON_MAX_DEPTH && id < nodes.Kind.Length then
+    if depth >= JSON_MAX_DEPTH then FD_ERR_DEPTH
+    elif nodeCount < 0 || nodeCount > nodes.Kind.Length || poolLen < 0 || poolLen > textPool.Length || id < 0 || id >= nodeCount then FD_ERR_CORRUPT
+    else
         let k = nodes.Kind.[id]
-        if k = JSON_NULL then fdEmitStr out pos "null"
+        if k = JSON_NULL then fdTryEmitStr out pos "null"
         elif k = JSON_BOOL then
-            if nodes.Data0.[id] <> 0 then fdEmitStr out pos "true" else fdEmitStr out pos "false"
+            let bv = nodes.Data0.[id]
+            if bv = 1 then fdTryEmitStr out pos "true"
+            elif bv = 0 then fdTryEmitStr out pos "false"
+            else FD_ERR_CORRUPT
         elif k = JSON_NUM_LIT then
-            fdEmitSlice out pos textPool nodes.Data0.[id] nodes.Data1.[id]
+            let off = nodes.Data0.[id]
+            let len = nodes.Data1.[id]
+            if len <= 0 || not (jsonPoolSliceValidBounded textPool poolLen off len) || not (jsonValidateNumberSlice textPool off len) then FD_ERR_CORRUPT
+            else fdTryEmitSlice out pos textPool off len
         elif k = JSON_STRING then
-            jsonEmitEscapedBytes out pos textPool nodes.Data0.[id] nodes.Data1.[id]
+            let off = nodes.Data0.[id]
+            let len = nodes.Data1.[id]
+            if not (jsonPoolSliceValidBounded textPool poolLen off len) then FD_ERR_CORRUPT
+            else jsonTryEmitEscapedBytes out pos textPool off len
         elif k = JSON_ARRAY then
-            fdEmitByte out pos 91
-            let mutable cur = nodes.Data0.[id]
-            let mutable first = true
-            let mutable guard = 0
-            while cur >= 0 && guard < 65536 do
-                if not first then fdEmitByte out pos 44
-                first <- false
-                jsonSerializeNode nodes textPool cur out pos (depth + 1)
-                cur <- if cur < nodes.NextSib.Length then nodes.NextSib.[cur] else -1
-                guard <- guard + 1
-            fdEmitByte out pos 93
+            let mutable rc = fdTryEmitByte out pos 91
+            if rc <> FD_OK then rc
+            else
+                let mutable cur = jsonChildrenBeginBounded nodes nodeCount id
+                if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                else
+                    let mutable first = true
+                    while rc = FD_OK && jsonCursorHasNext cur do
+                        if not first then rc <- fdTryEmitByte out pos 44
+                        first <- false
+                        if rc = FD_OK then
+                            rc <- jsonSerializeNodeCheckedBounded nodes nodeCount textPool poolLen (jsonCursorCurrent cur) out pos (depth + 1)
+                        if rc = FD_OK then
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then rc <- jsonCursorErr cur
+                    if rc = FD_OK && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                    elif rc = FD_OK then fdTryEmitByte out pos 93
+                    else rc
         elif k = JSON_OBJECT then
-            fdEmitByte out pos 123
-            let mutable cur = nodes.Data0.[id]
-            let mutable first = true
-            let mutable guard = 0
-            while cur >= 0 && guard < 65536 do
-                if cur < nodes.Kind.Length then
-                    if not first then fdEmitByte out pos 44
-                    first <- false
-                    jsonEmitEscapedBytes out pos textPool nodes.KeyOff.[cur] nodes.KeyLen.[cur]
-                    fdEmitByte out pos 58
-                    jsonSerializeNode nodes textPool cur out pos (depth + 1)
-                    cur <- nodes.NextSib.[cur]
-                else cur <- -1
-                guard <- guard + 1
-            fdEmitByte out pos 125
+            let mutable rc = fdTryEmitByte out pos 123
+            if rc <> FD_OK then rc
+            else
+                let mutable cur = jsonChildrenBeginBounded nodes nodeCount id
+                if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                else
+                    let mutable first = true
+                    while rc = FD_OK && jsonCursorHasNext cur do
+                        if not first then rc <- fdTryEmitByte out pos 44
+                        first <- false
+                        let cid = jsonCursorCurrent cur
+                        if rc = FD_OK then
+                            let kOff = nodes.KeyOff.[cid]
+                            let kLen = nodes.KeyLen.[cid]
+                            if not (jsonPoolSliceValidBounded textPool poolLen kOff kLen) then rc <- FD_ERR_CORRUPT
+                            else rc <- jsonTryEmitEscapedBytes out pos textPool kOff kLen
+                        if rc = FD_OK then
+                            rc <- fdTryEmitByte out pos 58
+                        if rc = FD_OK then
+                            rc <- jsonSerializeNodeCheckedBounded nodes nodeCount textPool poolLen cid out pos (depth + 1)
+                        if rc = FD_OK then
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then rc <- jsonCursorErr cur
+                    if rc = FD_OK && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                    elif rc = FD_OK then fdTryEmitByte out pos 125
+                    else rc
+        else FD_ERR_CORRUPT
 
+/// Checked compact JSON serialization bounded by live `meta.[0]` (nodeCnt) and `meta.[1]` (poolLen).
+/// Publishes `outLen.[0]` ONLY on `FD_OK` (resets `outLen.[0] <- 0` on any error).
+let jsonSerializeCheckedMeta (nodes: JsonNodeSoA) (textPool: int array) (meta: int array) (rootId: int) (out: int array) (outLen: int array) : int =
+    require (meta.Length >= 8 && outLen.Length >= 1)
+    outLen.[0] <- 0
+    let rc = jsonSerializeNodeCheckedBounded nodes meta.[0] textPool meta.[1] rootId out outLen 0
+    if rc <> FD_OK then outLen.[0] <- 0
+    rc
+
+/// Checked compact JSON serialization (pool mode).
+/// Publishes `outLen.[0]` ONLY on `FD_OK` (resets `outLen.[0] <- 0` on any error).
+let jsonSerializeChecked (nodes: JsonNodeSoA) (textPool: int array) (rootId: int) (out: int array) (outLen: int array) : int =
+    require (outLen.Length >= 1)
+    outLen.[0] <- 0
+    let rc = jsonSerializeNodeCheckedBounded nodes nodes.Kind.Length textPool textPool.Length rootId out outLen 0
+    if rc <> FD_OK then outLen.[0] <- 0
+    rc
+
+/// Legacy-signature compact JSON serializer (fail-closed): returns byte length (`>= 0`) on `FD_OK`,
+/// or exact negative `FD_ERR_*` (`FD_ERR_DEPTH`, `FD_ERR_OUTPUT_FULL`, `FD_ERR_CORRUPT`) on failure.
 let jsonSerialize (nodes: JsonNodeSoA) (textPool: int array) (rootId: int) (out: int array) : int =
     let pos : int array = Array.zeroCreate 1
-    pos.[0] <- 0
-    jsonSerializeNode nodes textPool rootId out pos 0
-    pos.[0]
+    let rc = jsonSerializeChecked nodes textPool rootId out pos
+    if rc = FD_OK then pos.[0] else rc
+
+let rec jsonBorrowedSerializeNodeCheckedBounded (nodes: JsonNodeSoA) (nodeCount: int) (src: int array) (srcLen: int) (escPool: int array) (escLen: int) (id: int) (out: int array) (pos: int array) (depth: int) : int =
+    require (pos.Length >= 1 && depth >= 0 && depth <= JSON_MAX_DEPTH)
+    decreases (JSON_MAX_DEPTH - depth)
+    if depth >= JSON_MAX_DEPTH then FD_ERR_DEPTH
+    elif nodeCount < 0 || nodeCount > nodes.Kind.Length || srcLen < 0 || srcLen > src.Length || escLen < 0 || escLen > escPool.Length || id < 0 || id >= nodeCount then FD_ERR_CORRUPT
+    else
+        let k = nodes.Kind.[id]
+        if k = JSON_NULL then fdTryEmitStr out pos "null"
+        elif k = JSON_BOOL then
+            let bv = nodes.Data0.[id]
+            if bv = 1 then fdTryEmitStr out pos "true"
+            elif bv = 0 then fdTryEmitStr out pos "false"
+            else FD_ERR_CORRUPT
+        elif k = JSON_NUM_LIT then
+            let off = nodes.Data0.[id]
+            let len = nodes.Data1.[id]
+            if len <= 0 || off < 0 || off > srcLen || len > srcLen - off || not (jsonValidateNumberSlice src off len) then FD_ERR_CORRUPT
+            else fdTryEmitSlice out pos src off len
+        elif k = JSON_STRING then
+            jsonBorrowedTryEmitEscapedBounded out pos src srcLen escPool escLen nodes.Data0.[id] nodes.Data1.[id]
+        elif k = JSON_ARRAY then
+            let mutable rc = fdTryEmitByte out pos 91
+            if rc <> FD_OK then rc
+            else
+                let mutable cur = jsonChildrenBeginBounded nodes nodeCount id
+                if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                else
+                    let mutable first = true
+                    while rc = FD_OK && jsonCursorHasNext cur do
+                        if not first then rc <- fdTryEmitByte out pos 44
+                        first <- false
+                        if rc = FD_OK then
+                            rc <- jsonBorrowedSerializeNodeCheckedBounded nodes nodeCount src srcLen escPool escLen (jsonCursorCurrent cur) out pos (depth + 1)
+                        if rc = FD_OK then
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then rc <- jsonCursorErr cur
+                    if rc = FD_OK && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                    elif rc = FD_OK then fdTryEmitByte out pos 93
+                    else rc
+        elif k = JSON_OBJECT then
+            let mutable rc = fdTryEmitByte out pos 123
+            if rc <> FD_OK then rc
+            else
+                let mutable cur = jsonChildrenBeginBounded nodes nodeCount id
+                if jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                else
+                    let mutable first = true
+                    while rc = FD_OK && jsonCursorHasNext cur do
+                        if not first then rc <- fdTryEmitByte out pos 44
+                        first <- false
+                        let cid = jsonCursorCurrent cur
+                        if rc = FD_OK then
+                            rc <- jsonBorrowedTryEmitEscapedBounded out pos src srcLen escPool escLen nodes.KeyOff.[cid] nodes.KeyLen.[cid]
+                        if rc = FD_OK then
+                            rc <- fdTryEmitByte out pos 58
+                        if rc = FD_OK then
+                            rc <- jsonBorrowedSerializeNodeCheckedBounded nodes nodeCount src srcLen escPool escLen cid out pos (depth + 1)
+                        if rc = FD_OK then
+                            cur <- jsonChildrenNext nodes cur
+                            if jsonCursorErr cur <> FD_OK then rc <- jsonCursorErr cur
+                    if rc = FD_OK && jsonCursorErr cur <> FD_OK then jsonCursorErr cur
+                    elif rc = FD_OK then fdTryEmitByte out pos 125
+                    else rc
+        else FD_ERR_CORRUPT
+
+/// Checked compact JSON serialization (borrowed mode, bounded by live `meta.[0]`/`meta.[1]`/`meta.[5]`).
+/// Publishes `outLen.[0]` ONLY on `FD_OK` (resets `outLen.[0] <- 0` on any error).
+let jsonBorrowedSerializeCheckedMeta (nodes: JsonNodeSoA) (src: int array) (escPool: int array) (meta: int array) (rootId: int) (out: int array) (outLen: int array) : int =
+    require (meta.Length >= 8 && outLen.Length >= 1)
+    outLen.[0] <- 0
+    let rc = jsonBorrowedSerializeNodeCheckedBounded nodes meta.[0] src meta.[5] escPool meta.[1] rootId out outLen 0
+    if rc <> FD_OK then outLen.[0] <- 0
+    rc
+
+/// Checked compact JSON serialization (borrowed mode).
+/// Publishes `outLen.[0]` ONLY on `FD_OK` (resets `outLen.[0] <- 0` on any error).
+let jsonBorrowedSerializeChecked (nodes: JsonNodeSoA) (src: int array) (srcLen: int) (escPool: int array) (rootId: int) (out: int array) (outLen: int array) : int =
+    require (outLen.Length >= 1)
+    outLen.[0] <- 0
+    let rc = jsonBorrowedSerializeNodeCheckedBounded nodes nodes.Kind.Length src srcLen escPool escPool.Length rootId out outLen 0
+    if rc <> FD_OK then outLen.[0] <- 0
+    rc

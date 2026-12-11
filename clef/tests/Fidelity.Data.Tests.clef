@@ -59,6 +59,404 @@ let runJsonTests (passed: int array) (failed: int array) : unit =
     let neg6 = "{\"a\": 1e}"
     checkCond passed failed (jsonParseBytes (fdStrToBytes neg6) neg6.Length nodes textPool meta <> FD_OK) "json: reject malformed exponent"
 
+let runJsonHardeningTests (passed: int array) (failed: int array) : unit =
+    let iVal : int array = Array.zeroCreate 1
+    let outLen : int array = Array.zeroCreate 1
+    let spanOut : int array = Array.zeroCreate 2
+    let meta : int array = Array.zeroCreate 8
+
+    // 1. Byte-dense borrowed parser + JsonSpanSoA + JsonObjIndex (unescaped, escaped, raw spans, duplicate first-wins)
+    let jB = "{\"plain\":\"hello\",\"esc\":\"line1\\n\\u0041\\uD83D\\uDE00\",\"esc\\nkey\":42,\"num\":9007199254740993,\"nested\":{\"a\":true,\"b\":[10,null]},\"dup\":1,\"dup\":99}"
+    let bB = fdStrToBytes jB
+    let bNodes = jsonNodeSoaCreate 64
+    let bSpans = jsonSpanSoaCreate 64
+    let escPool : int array = Array.zeroCreate 256
+    let rcB = jsonParseBorrowed bB jB.Length bNodes bSpans escPool meta
+    checkCond passed failed (rcB = FD_OK) "json-borrowed: parse mixed plain/escaped doc"
+    let rB = meta.[4]
+    // Unescaped string borrows directly from src (Data0 <= srcLen); escaped string uses escPool (Data0 >= srcLen + 1)
+    let plainId = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "plain"
+    let escId = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "esc"
+    let escKeyId = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "esc\nkey"
+    let numId = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "num"
+    let nestedId = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "nested"
+    checkCond passed failed (plainId >= 0 && bNodes.Data0.[plainId] <= jB.Length && jsonBorrowedAsString bNodes bB jB.Length escPool plainId = "hello") "json-borrowed: plain string zero-copy in src"
+    checkCond passed failed (escId >= 0 && bNodes.Data0.[escId] >= jB.Length + 1 && (jsonBorrowedAsString bNodes bB jB.Length escPool escId).Length = 11) "json-borrowed: escaped string decoded into compact escPool"
+    checkCond passed failed (escKeyId >= 0 && bNodes.KeyOff.[escKeyId] >= jB.Length + 1 && jsonBorrowedTryAsInt64 bNodes bB jB.Length escKeyId iVal = 1 && iVal.[0] = 42) "json-borrowed: escaped key decoded & lookup matches"
+    checkCond passed failed (numId >= 0 && bNodes.Data0.[numId] <= jB.Length && jsonBorrowedNumText bNodes bB jB.Length numId = "9007199254740993" && jsonBorrowedTryAsInt64 bNodes bB jB.Length numId iVal = 1 && iVal.[0] = 9007199254740993) "json-borrowed: exact numeric lexeme zero-copy"
+    checkCond passed failed (nestedId >= 0 && jsonBorrowedRawSpan bSpans jB.Length nestedId spanOut = FD_OK && fdSliceToStr bB spanOut.[0] spanOut.[1] = "{\"a\":true,\"b\":[10,null]}") "json-borrowed: exact raw byte span for opaque nested object"
+    checkCond passed failed (jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "absent" = FD_ERR_NOT_FOUND) "json-borrowed: missing key returns FD_ERR_NOT_FOUND"
+    // Pure-unescaped document touches 0 bytes of escPool
+    let jPure = "{\"k1\":\"v1\",\"k2\":12345,\"k3\":[true,false,null]}"
+    let bPure = fdStrToBytes jPure
+    let pNodes = jsonNodeSoaCreate 32
+    let pSpans = jsonSpanSoaCreate 32
+    let pEsc : int array = Array.zeroCreate 8
+    let pMeta : int array = Array.zeroCreate 8
+    let rcPure = jsonParseBorrowed bPure jPure.Length pNodes pSpans pEsc pMeta
+    checkCond passed failed (rcPure = FD_OK && pMeta.[1] = 0) "json-borrowed: unescaped doc uses 0 bytes of escPool"
+    // JsonObjIndex duplicate-key first-wins parity + slice lookup
+    let bIdx = jsonBorrowedObjIndexBuild bNodes bB escPool meta rB
+    checkCond passed failed (bIdx.Err = FD_OK && bIdx.Count = 6) "json-index: built borrowed index (6 unique keys)"
+    let dupProp = jsonBorrowedPropChecked bNodes bB jB.Length escPool rB "dup"
+    let dupIdx = jsonBorrowedObjIndexFind bIdx bNodes bB jB.Length escPool "dup"
+    checkCond passed failed (dupProp >= 0 && dupIdx = dupProp && jsonBorrowedTryAsInt64 bNodes bB jB.Length dupIdx iVal = 1 && iVal.[0] = 1) "json-index: first-wins parity with jsonProp on duplicate keys"
+    let keyNeedle = fdStrToBytes "nested"
+    checkCond passed failed (jsonBorrowedObjIndexFindSlice bIdx bNodes bB jB.Length escPool keyNeedle 0 keyNeedle.Length = nestedId) "json-index: zero-alloc slice lookup matches"
+    checkCond passed failed (jsonBorrowedObjIndexFind bIdx bNodes bB jB.Length escPool "missing" = FD_ERR_NOT_FOUND) "json-index: missing key returns FD_ERR_NOT_FOUND"
+    // Borrowed serialize round-trip
+    let bOut : int array = Array.zeroCreate 512
+    let rcBSer = jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB bOut outLen
+    checkCond passed failed (rcBSer = FD_OK && outLen.[0] > 0) "json-borrowed: serialize checked succeeds"
+    let rtNodes = jsonNodeSoaCreate 64
+    let rtSpans = jsonSpanSoaCreate 64
+    let rtEsc : int array = Array.zeroCreate 256
+    let rcBRt = jsonParseBorrowed bOut outLen.[0] rtNodes rtSpans rtEsc meta
+    checkCond passed failed (rcBRt = FD_OK && jsonCount rtNodes meta.[4] = 7 && jsonBorrowedAsString rtNodes bOut outLen.[0] rtEsc (jsonBorrowedPropChecked rtNodes bOut outLen.[0] rtEsc meta.[4] "plain") = "hello") "json-borrowed: serialize round-trip preserves structure"
+
+    // 2. Exact-Reason Negative: signed 64-bit overflow (including -92233720368547758080 wrap!) rejected cleanly
+    let jOvf = "{\"neg10\":-92233720368547758080,\"neg1\":-9223372036854775809,\"pos1\":9223372036854775808}"
+    let bOvf = fdStrToBytes jOvf
+    let ovfNodes = jsonNodeSoaCreate 16
+    let ovfSpans = jsonSpanSoaCreate 16
+    let ovfPool : int array = Array.zeroCreate 256
+    let ovfMeta : int array = Array.zeroCreate 8
+    checkCond passed failed (jsonParseBytes bOvf jOvf.Length ovfNodes ovfPool ovfMeta = FD_OK) "json-int64: parse out-of-range int64 literals as exact JSON_NUM_LIT"
+    checkCond passed failed (jsonTryAsInt64 ovfNodes ovfPool (jsonProp ovfNodes ovfPool ovfMeta.[4] "neg10") iVal = 0) "json-neg: -92233720368547758080 rejected by jsonTryAsInt64 (no wrap to 0)"
+    checkCond passed failed (jsonTryAsInt64 ovfNodes ovfPool (jsonProp ovfNodes ovfPool ovfMeta.[4] "neg1") iVal = 0) "json-neg: -9223372036854775809 rejected by jsonTryAsInt64"
+    checkCond passed failed (jsonTryAsInt64 ovfNodes ovfPool (jsonProp ovfNodes ovfPool ovfMeta.[4] "pos1") iVal = 0) "json-neg: 9223372036854775808 rejected by jsonTryAsInt64"
+    checkCond passed failed (jsonParseBorrowed bOvf jOvf.Length ovfNodes ovfSpans ovfPool ovfMeta = FD_OK) "json-int64: borrowed parse out-of-range int64 literals"
+    checkCond passed failed (jsonBorrowedTryAsInt64 ovfNodes bOvf jOvf.Length (jsonBorrowedPropChecked ovfNodes bOvf jOvf.Length ovfPool ovfMeta.[4] "neg10") iVal = 0) "json-neg: -92233720368547758080 rejected by jsonBorrowedTryAsInt64"
+
+    // 2b. Exact-Reason Negative: escape decoding pool exhaustion returns FD_ERR_OVERFLOW (never silent drop!)
+    let escDoc = "\"a\\nb\\nc\\nd\""
+    let escBytes = fdStrToBytes escDoc
+    let tinyPool : int array = Array.zeroCreate 3
+    let smNodes = jsonNodeSoaCreate 8
+    let smSpans = jsonSpanSoaCreate 8
+    checkCond passed failed (jsonParseBytes escBytes escDoc.Length smNodes tinyPool meta = FD_ERR_OVERFLOW) "json-neg: pool exhaustion in jsonDecodeEscape returns FD_ERR_OVERFLOW"
+    checkCond passed failed (jsonParseBorrowed escBytes escDoc.Length smNodes smSpans tinyPool meta = FD_ERR_OVERFLOW) "json-neg: borrowed escPool exhaustion in jsonDecodeEscape returns FD_ERR_OVERFLOW"
+    let uEscDoc = "\"\\uD83D\\uDE00\""
+    let uEscBytes = fdStrToBytes uEscDoc
+    let tiny2 : int array = Array.zeroCreate 2
+    checkCond passed failed (jsonParseBytes uEscBytes uEscDoc.Length smNodes tiny2 meta = FD_ERR_OVERFLOW) "json-neg: UTF-8 surrogate escape overflow returns FD_ERR_OVERFLOW"
+
+    // 3. Exact-Reason Boundary: depth 128 positive control succeeds, depth 129 returns FD_ERR_DEPTH (never omits nodes!)
+    let deepNodes = jsonNodeSoaCreate 140
+    let deepPool : int array = Array.zeroCreate 16
+    let mutable di = 0
+    while di < 128 do
+        deepNodes.Kind.[di] <- JSON_ARRAY
+        deepNodes.KeyOff.[di] <- -1
+        deepNodes.KeyLen.[di] <- 0
+        deepNodes.NextSib.[di] <- -1
+        if di < 127 then
+            deepNodes.Data0.[di] <- di + 1
+            deepNodes.Data1.[di] <- 1
+        else
+            deepNodes.Data0.[di] <- -1
+            deepNodes.Data1.[di] <- 0
+        di <- di + 1
+    let deepOut : int array = Array.zeroCreate 1024
+    checkCond passed failed (jsonSerializeChecked deepNodes deepPool 0 deepOut outLen = FD_OK && outLen.[0] = 256) "json-pos: serializeChecked depth 128 succeeds (256 bytes)"
+    checkCond passed failed (jsonBorrowedSerializeChecked deepNodes deepPool 0 deepPool 0 deepOut outLen = FD_OK && outLen.[0] = 256) "json-pos: borrowed serializeChecked depth 128 succeeds"
+    // Extend to depth 129 (node 128 sits at depth = 128 >= JSON_MAX_DEPTH)
+    deepNodes.Data0.[127] <- 128
+    deepNodes.Data1.[127] <- 1
+    deepNodes.Kind.[128] <- JSON_ARRAY
+    deepNodes.Data0.[128] <- -1
+    deepNodes.Data1.[128] <- 0
+    deepNodes.KeyOff.[128] <- -1
+    deepNodes.KeyLen.[128] <- 0
+    deepNodes.NextSib.[128] <- -1
+    checkCond passed failed (jsonSerializeChecked deepNodes deepPool 0 deepOut outLen = FD_ERR_DEPTH && outLen.[0] = 0) "json-neg: serializeChecked depth 129 returns FD_ERR_DEPTH with outLen=0"
+    checkCond passed failed (jsonSerialize deepNodes deepPool 0 deepOut = FD_ERR_DEPTH) "json-neg: jsonSerialize depth 129 returns FD_ERR_DEPTH"
+    checkCond passed failed (jsonBorrowedSerializeChecked deepNodes deepPool 0 deepPool 0 deepOut outLen = FD_ERR_DEPTH && outLen.[0] = 0) "json-neg: borrowed serializeChecked depth 129 returns FD_ERR_DEPTH with outLen=0"
+
+    // 4. Exact-Reason Negative: undersized output buffer returns FD_ERR_OUTPUT_FULL and resets outLen to 0!
+    let fitOut : int array = Array.zeroCreate 512
+    let rcFit = jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB fitOut outLen
+    let exactLen = outLen.[0]
+    let exactBuf : int array = Array.zeroCreate exactLen
+    let shortBuf : int array = Array.zeroCreate (exactLen - 1)
+    let tinyOut : int array = Array.zeroCreate 8
+    checkCond passed failed (rcFit = FD_OK && jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB exactBuf outLen = FD_OK && outLen.[0] = exactLen) "json-pos: exact-size output buffer succeeds"
+    checkCond passed failed (jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB shortBuf outLen = FD_ERR_OUTPUT_FULL && outLen.[0] = 0) "json-neg: output buffer 1 byte short returns FD_ERR_OUTPUT_FULL with outLen=0"
+    let pPool : int array = Array.zeroCreate 1024
+    let pNodes2 = jsonNodeSoaCreate 64
+    let _ = jsonParseBytes bB jB.Length pNodes2 pPool meta
+    checkCond passed failed (jsonSerializeChecked pNodes2 pPool meta.[4] tinyOut outLen = FD_ERR_OUTPUT_FULL && outLen.[0] = 0) "json-neg: pool serializeChecked undersized buffer returns FD_ERR_OUTPUT_FULL with outLen=0"
+    checkCond passed failed (jsonSerialize pNodes2 pPool meta.[4] tinyOut = FD_ERR_OUTPUT_FULL) "json-neg: pool jsonSerialize undersized buffer returns FD_ERR_OUTPUT_FULL"
+
+    // 5. Fault-Injection Negatives: cycles, premature -1, extra tail, out-of-range Data0/KeyOff -> FD_ERR_CORRUPT
+    let fNodes = jsonNodeSoaCreate 16
+    let fPool : int array = Array.zeroCreate 128
+    let fDoc = "{\"a\":\"val\",\"b\":123}"
+    let fBytes = fdStrToBytes fDoc
+    let _ = jsonParseBytes fBytes fDoc.Length fNodes fPool meta
+    let fRoot = meta.[4]
+    let fA = jsonPropChecked fNodes fPool fRoot "a"
+    let fB = jsonPropChecked fNodes fPool fRoot "b"
+    checkCond passed failed (fA >= 0 && fB >= 0) "json-fault: baseline parse ok"
+
+    // 5a. Self-loop cycle: fA.NextSib <- fA
+    fNodes.NextSib.[fA] <- fA
+    let mutable curSelf = jsonChildrenBegin fNodes fRoot
+    curSelf <- jsonChildrenNext fNodes curSelf
+    checkCond passed failed (jsonCursorErr curSelf = FD_ERR_CORRUPT) "json-fault: cursor catches self-loop NextSib"
+    checkCond passed failed (jsonPropChecked fNodes fPool fRoot "missing" = FD_ERR_CORRUPT) "json-fault: jsonPropChecked catches self-loop"
+    checkCond passed failed ((jsonObjIndexBuild fNodes fPool meta fRoot).Err = FD_ERR_CORRUPT) "json-fault: jsonObjIndexBuild catches self-loop"
+    checkCond passed failed (jsonSerializeChecked fNodes fPool fRoot fitOut outLen = FD_ERR_CORRUPT) "json-fault: serializeChecked catches self-loop"
+
+    // 5b. 2-node cycle: fA -> fB -> fA
+    fNodes.NextSib.[fA] <- fB
+    fNodes.NextSib.[fB] <- fA
+    let mutable curCyc = jsonChildrenBegin fNodes fRoot
+    while jsonCursorHasNext curCyc do
+        curCyc <- jsonChildrenNext fNodes curCyc
+    checkCond passed failed (jsonCursorErr curCyc = FD_ERR_CORRUPT) "json-fault: cursor catches 2-cycle via tail check"
+    checkCond passed failed (jsonPropChecked fNodes fPool fRoot "missing" = FD_ERR_CORRUPT) "json-fault: jsonPropChecked catches 2-cycle"
+    checkCond passed failed ((jsonObjIndexBuild fNodes fPool meta fRoot).Err = FD_ERR_CORRUPT) "json-fault: jsonObjIndexBuild catches 2-cycle"
+    checkCond passed failed (jsonSerializeChecked fNodes fPool fRoot fitOut outLen = FD_ERR_CORRUPT) "json-fault: serializeChecked catches 2-cycle"
+
+    // 5c. Premature -1 before Data1 count reached (restore clean list, set Data1 <- 3)
+    fNodes.NextSib.[fB] <- -1
+    fNodes.Data1.[fRoot] <- 3
+    let mutable curPrem = jsonChildrenBegin fNodes fRoot
+    while jsonCursorHasNext curPrem do
+        curPrem <- jsonChildrenNext fNodes curPrem
+    checkCond passed failed (jsonCursorErr curPrem = FD_ERR_CORRUPT) "json-fault: cursor catches premature -1"
+    checkCond passed failed (jsonSerializeChecked fNodes fPool fRoot fitOut outLen = FD_ERR_CORRUPT) "json-fault: serializeChecked catches premature -1"
+
+    // 5d. Extra sibling past Data1 count (set Data1 <- 1 when fA.NextSib = fB)
+    fNodes.Data1.[fRoot] <- 1
+    let mutable curTail = jsonChildrenBegin fNodes fRoot
+    while jsonCursorHasNext curTail do
+        curTail <- jsonChildrenNext fNodes curTail
+    checkCond passed failed (jsonCursorErr curTail = FD_ERR_CORRUPT) "json-fault: cursor catches extra sibling past Data1"
+
+    // 5e. Out-of-range KeyOff / Data0 slice
+    fNodes.Data1.[fRoot] <- 2
+    let origKeyOff = fNodes.KeyOff.[fA]
+    fNodes.KeyOff.[fA] <- 999999
+    checkCond passed failed (jsonPropChecked fNodes fPool fRoot "a" = FD_ERR_CORRUPT) "json-fault: jsonPropChecked catches out-of-range KeyOff"
+    checkCond passed failed ((jsonObjIndexBuild fNodes fPool meta fRoot).Err = FD_ERR_CORRUPT) "json-fault: jsonObjIndexBuild catches out-of-range KeyOff"
+    checkCond passed failed (jsonSerializeChecked fNodes fPool fRoot fitOut outLen = FD_ERR_CORRUPT) "json-fault: serializeChecked catches out-of-range KeyOff"
+    fNodes.KeyOff.[fA] <- origKeyOff
+    fNodes.Data0.[fA] <- 999999
+    checkCond passed failed (jsonSerializeChecked fNodes fPool fRoot fitOut outLen = FD_ERR_CORRUPT) "json-fault: serializeChecked catches out-of-range string Data0"
+
+    // 5f. Corrupt scalar payloads: non-numeric JSON_NUM_LIT and invalid JSON_BOOL payload -> FD_ERR_CORRUPT
+    let sNodes = jsonNodeSoaCreate 16
+    let sSpans = jsonSpanSoaCreate 16
+    let sPool : int array = Array.zeroCreate 128
+    let sDoc = "{\"s\":\"abc\",\"n\":123,\"b\":true}"
+    let sBytes = fdStrToBytes sDoc
+    let _ = jsonParseBytes sBytes sDoc.Length sNodes sPool meta
+    let sRoot = meta.[4]
+    let sS = jsonPropChecked sNodes sPool sRoot "s"
+    let sN = jsonPropChecked sNodes sPool sRoot "n"
+    let sB = jsonPropChecked sNodes sPool sRoot "b"
+    let origNumOff = sNodes.Data0.[sN]
+    let origNumLen = sNodes.Data1.[sN]
+    sNodes.Data0.[sN] <- sNodes.Data0.[sS]
+    sNodes.Data1.[sN] <- sNodes.Data1.[sS]
+    checkCond passed failed (jsonSerializeChecked sNodes sPool sRoot fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: pool serializeChecked rejects non-numeric JSON_NUM_LIT"
+    sNodes.Data0.[sN] <- origNumOff
+    sNodes.Data1.[sN] <- origNumLen
+    sNodes.Data0.[sB] <- 2
+    checkCond passed failed (jsonSerializeChecked sNodes sPool sRoot fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: pool serializeChecked rejects invalid JSON_BOOL payload (2)"
+    let _ = jsonParseBorrowed sBytes sDoc.Length sNodes sSpans sPool meta
+    let sbRoot = meta.[4]
+    let sbS = jsonBorrowedPropChecked sNodes sBytes sDoc.Length sPool sbRoot "s"
+    let sbN = jsonBorrowedPropChecked sNodes sBytes sDoc.Length sPool sbRoot "n"
+    let sbB = jsonBorrowedPropChecked sNodes sBytes sDoc.Length sPool sbRoot "b"
+    let origBNumOff = sNodes.Data0.[sbN]
+    let origBNumLen = sNodes.Data1.[sbN]
+    sNodes.Data0.[sbN] <- sNodes.Data0.[sbS]
+    sNodes.Data1.[sbN] <- sNodes.Data1.[sbS]
+    checkCond passed failed (jsonBorrowedSerializeChecked sNodes sBytes sDoc.Length sPool sbRoot fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: borrowed serializeChecked rejects non-numeric JSON_NUM_LIT"
+    sNodes.Data0.[sbN] <- origBNumOff
+    sNodes.Data1.[sbN] <- origBNumLen
+    sNodes.Data0.[sbB] <- 7
+    checkCond passed failed (jsonBorrowedSerializeChecked sNodes sBytes sDoc.Length sPool sbRoot fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: borrowed serializeChecked rejects invalid JSON_BOOL payload (7)"
+
+    // 5g. Live-extent arena reuse: stale node >= meta.[0] and stale pool slice >= meta.[1] rejected by Meta/Bounded APIs & JsonObjIndex lookup
+    let rNodes = jsonNodeSoaCreate 32
+    let rSpans = jsonSpanSoaCreate 32
+    let rPool : int array = Array.zeroCreate 256
+    let rMeta : int array = Array.zeroCreate 8
+    let largeDoc = "{\"a\":1,\"b\":2,\"c\":3,\"d\":\"stale_secret\"}"
+    let smallDoc = "{\"x\":\"hi\"}"
+    let _ = jsonParseBytes (fdStrToBytes largeDoc) largeDoc.Length rNodes rPool rMeta
+    let staleNodeId = rMeta.[0] - 1
+    let staleTextOff = rMeta.[1] - 4
+    let _ = jsonParseBytes (fdStrToBytes smallDoc) smallDoc.Length rNodes rPool rMeta
+    let rRoot = rMeta.[4]
+    let rX = jsonPropChecked rNodes rPool rRoot "x"
+    checkCond passed failed (rMeta.[0] = 2 && staleNodeId >= rMeta.[0] && staleTextOff >= rMeta.[1]) "json-fault: arena reuse setup has stale node & pool bytes beyond live extent"
+    // Build live-bounded index via default jsonObjIndexBuild before mutating KeyOff / slot to stale extent
+    let rIdx = jsonObjIndexBuild rNodes rPool rMeta rRoot
+    let xNeedle = fdStrToBytes "x"
+    rPool.[rMeta.[1]] <- int 'x'
+    let origRXKeyOff = rNodes.KeyOff.[rX]
+    rNodes.KeyOff.[rX] <- rMeta.[1]
+    checkCond passed failed (rIdx.Err = FD_OK && jsonObjIndexFind rIdx rNodes rPool "x" = FD_ERR_CORRUPT) "json-fault: jsonObjIndexFind rejects redirected KeyOff >= live PoolLen"
+    checkCond passed failed (jsonObjIndexFindSlice rIdx rNodes rPool xNeedle 0 1 = FD_ERR_CORRUPT) "json-fault: jsonObjIndexFindSlice rejects redirected KeyOff >= live PoolLen"
+    rNodes.KeyOff.[rX] <- origRXKeyOff
+    // Inject stale node id >= live NodeCount carrying valid live KeyOff/KeyLen so ONLY the NodeCount guard can reject it!
+    let origStaleKeyOff = rNodes.KeyOff.[staleNodeId]
+    let origStaleKeyLen = rNodes.KeyLen.[staleNodeId]
+    rNodes.KeyOff.[staleNodeId] <- rNodes.KeyOff.[rX]
+    rNodes.KeyLen.[staleNodeId] <- rNodes.KeyLen.[rX]
+    let xHash = jsonFnv1aStr "x"
+    let xSlot = xHash &&& rIdx.Mask
+    let origSlotCid = rIdx.Slots.[xSlot]
+    rIdx.Slots.[xSlot] <- staleNodeId
+    checkCond passed failed (jsonObjIndexFind rIdx rNodes rPool "x" = FD_ERR_CORRUPT) "json-fault: jsonObjIndexFind rejects stale node >= live NodeCount (isolated)"
+    checkCond passed failed (jsonObjIndexFindSlice rIdx rNodes rPool xNeedle 0 1 = FD_ERR_CORRUPT) "json-fault: jsonObjIndexFindSlice rejects stale node >= live NodeCount (isolated)"
+    rIdx.Slots.[xSlot] <- origSlotCid
+    rNodes.KeyOff.[staleNodeId] <- origStaleKeyOff
+    rNodes.KeyLen.[staleNodeId] <- origStaleKeyLen
+    // Same live-extent stale-key & stale-node verification for default borrowed builder & both borrowed lookups!
+    let bLargeDoc = "{\"k\\na\":1,\"k\\nb\":2}"
+    let bSmallDoc = "{\"k\\nx\":7}"
+    let bSmallBytes = fdStrToBytes bSmallDoc
+    let _ = jsonParseBorrowed (fdStrToBytes bLargeDoc) bLargeDoc.Length rNodes rSpans rPool rMeta
+    let bStaleNode = rMeta.[0] - 1
+    let _ = jsonParseBorrowed bSmallBytes bSmallDoc.Length rNodes rSpans rPool rMeta
+    let brRoot = rMeta.[4]
+    let brX = jsonBorrowedPropChecked rNodes bSmallBytes bSmallDoc.Length rPool brRoot "k\nx"
+    let brIdx = jsonBorrowedObjIndexBuild rNodes bSmallBytes rPool rMeta brRoot
+    let kxNeedle = fdStrToBytes "k\nx"
+    let staleEscOff = rMeta.[1]
+    rPool.[staleEscOff] <- int 'k'
+    rPool.[staleEscOff + 1] <- 10
+    rPool.[staleEscOff + 2] <- int 'x'
+    let origBrKeyOff = rNodes.KeyOff.[brX]
+    rNodes.KeyOff.[brX] <- (bSmallDoc.Length + 1) + staleEscOff
+    checkCond passed failed (brIdx.Err = FD_OK && jsonBorrowedObjIndexFind brIdx rNodes bSmallBytes bSmallDoc.Length rPool "k\nx" = FD_ERR_CORRUPT) "json-fault: jsonBorrowedObjIndexFind rejects redirected esc KeyOff >= live escLen"
+    checkCond passed failed (jsonBorrowedObjIndexFindSlice brIdx rNodes bSmallBytes bSmallDoc.Length rPool kxNeedle 0 3 = FD_ERR_CORRUPT) "json-fault: jsonBorrowedObjIndexFindSlice rejects redirected esc KeyOff >= live escLen"
+    rNodes.KeyOff.[brX] <- origBrKeyOff
+    let origBStaleKeyOff = rNodes.KeyOff.[bStaleNode]
+    let origBStaleKeyLen = rNodes.KeyLen.[bStaleNode]
+    rNodes.KeyOff.[bStaleNode] <- rNodes.KeyOff.[brX]
+    rNodes.KeyLen.[bStaleNode] <- rNodes.KeyLen.[brX]
+    let kxSlot = (jsonFnv1aStr "k\nx") &&& brIdx.Mask
+    let origBrSlot = brIdx.Slots.[kxSlot]
+    brIdx.Slots.[kxSlot] <- bStaleNode
+    checkCond passed failed (jsonBorrowedObjIndexFind brIdx rNodes bSmallBytes bSmallDoc.Length rPool "k\nx" = FD_ERR_CORRUPT) "json-fault: jsonBorrowedObjIndexFind rejects stale node >= live NodeCount (isolated)"
+    checkCond passed failed (jsonBorrowedObjIndexFindSlice brIdx rNodes bSmallBytes bSmallDoc.Length rPool kxNeedle 0 3 = FD_ERR_CORRUPT) "json-fault: jsonBorrowedObjIndexFindSlice rejects stale node >= live NodeCount (isolated)"
+    brIdx.Slots.[kxSlot] <- origBrSlot
+    rNodes.KeyOff.[bStaleNode] <- origBStaleKeyOff
+    rNodes.KeyLen.[bStaleNode] <- origBStaleKeyLen
+    // Restore pooled smallDoc to test cursor, builder, and serializer against stale node & pool bytes
+    let _ = jsonParseBytes (fdStrToBytes smallDoc) smallDoc.Length rNodes rPool rMeta
+    let rRoot2 = rMeta.[4]
+    let rX2 = jsonPropChecked rNodes rPool rRoot2 "x"
+    rNodes.NextSib.[rX2] <- staleNodeId
+    rNodes.Data1.[rRoot2] <- 2
+    let mutable curLive = jsonChildrenBeginBounded rNodes rMeta.[0] rRoot2
+    while jsonCursorHasNext curLive do
+        curLive <- jsonChildrenNext rNodes curLive
+    checkCond passed failed (jsonCursorErr curLive = FD_ERR_CORRUPT) "json-fault: jsonChildrenBeginBounded rejects stale node >= meta.[0]"
+    checkCond passed failed ((jsonObjIndexBuild rNodes rPool rMeta rRoot2).Err = FD_ERR_CORRUPT) "json-fault: jsonObjIndexBuild rejects stale node >= meta.[0]"
+    checkCond passed failed (jsonSerializeCheckedMeta rNodes rPool rMeta rRoot2 fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: jsonSerializeCheckedMeta rejects stale node >= meta.[0]"
+    // Restore clean sibling list, then point Data0 to stale text >= meta.[1] (physically in-bounds of rPool)
+    rNodes.NextSib.[rX2] <- -1
+    rNodes.Data1.[rRoot2] <- 1
+    rNodes.Data0.[rX2] <- staleTextOff
+    rNodes.Data1.[rX2] <- 4
+    checkCond passed failed (jsonSerializeCheckedMeta rNodes rPool rMeta rRoot2 fitOut outLen = FD_ERR_CORRUPT && outLen.[0] = 0) "json-fault: jsonSerializeCheckedMeta rejects stale pool offset >= meta.[1]"
+
+    // 5h. Live-bounded raw span reuse: parse [0] then 123 into same arenas -> stale node 1 rejected!
+    let _ = jsonParseBorrowed (fdStrToBytes "[0]") 3 rNodes rSpans rPool rMeta
+    let _ = jsonParseBorrowed (fdStrToBytes "123") 3 rNodes rSpans rPool rMeta
+    checkCond passed failed (rMeta.[0] = 1 && jsonBorrowedRawSpanMeta rSpans rMeta 0 spanOut = FD_OK && spanOut.[0] = 0 && spanOut.[1] = 3) "json-pos: jsonBorrowedRawSpanMeta accepts live node 0"
+    checkCond passed failed (jsonBorrowedRawSpanMeta rSpans rMeta 1 spanOut = FD_ERR_CORRUPT) "json-fault: jsonBorrowedRawSpanMeta rejects stale node 1 >= meta.[0]"
+
+    // 5i. Truncated/out-of-range srcLen fail-closed (no silent clamp!)
+    let twoBytes = fdStrToBytes "[]"
+    checkCond passed failed (jsonParseBytes twoBytes 2 rNodes rPool rMeta = FD_OK) "json-pos: jsonParseBytes exact srcLen=2 succeeds"
+    checkCond passed failed (jsonParseBytes twoBytes 3 rNodes rPool rMeta = FD_ERR_CORRUPT) "json-neg: jsonParseBytes srcLen > buf.Length returns FD_ERR_CORRUPT"
+    checkCond passed failed (jsonParseBytes twoBytes (-1) rNodes rPool rMeta = FD_ERR_CORRUPT) "json-neg: jsonParseBytes negative srcLen returns FD_ERR_CORRUPT"
+    checkCond passed failed (jsonParseBorrowed twoBytes 2 rNodes rSpans rPool rMeta = FD_OK) "json-pos: jsonParseBorrowed exact srcLen=2 succeeds"
+    checkCond passed failed (jsonParseBorrowed twoBytes 3 rNodes rSpans rPool rMeta = FD_ERR_CORRUPT) "json-neg: jsonParseBorrowed srcLen > buf.Length returns FD_ERR_CORRUPT"
+    checkCond passed failed (jsonParseBorrowed twoBytes (-1) rNodes rSpans rPool rMeta = FD_ERR_CORRUPT) "json-neg: jsonParseBorrowed negative srcLen returns FD_ERR_CORRUPT"
+
+    // 6. Scale Positive Control: 65,537-sibling object & 65,537-element array (proves 65536 truncation is eliminated!)
+    let bigN = 65537
+    let bigObjBuf : int array = Array.zeroCreate 1200000
+    let wPos : int array = Array.zeroCreate 1
+    wPos.[0] <- 0
+    fdEmitByte bigObjBuf wPos 123
+    let mutable k = 0
+    while k < bigN do
+        if k > 0 then fdEmitByte bigObjBuf wPos 44
+        fdEmitByte bigObjBuf wPos 34
+        fdEmitByte bigObjBuf wPos 107
+        fdEmitInt bigObjBuf wPos k
+        fdEmitStr bigObjBuf wPos "\":"
+        fdEmitInt bigObjBuf wPos k
+        k <- k + 1
+    fdEmitByte bigObjBuf wPos 125
+    let bigObjLen = wPos.[0]
+    let bigNodes = jsonNodeSoaCreate 70000
+    let bigSpans = jsonSpanSoaCreate 70000
+    let bigEsc : int array = Array.zeroCreate 64
+    let rcBig = jsonParseBorrowed bigObjBuf bigObjLen bigNodes bigSpans bigEsc meta
+    checkCond passed failed (rcBig = FD_OK && meta.[0] = bigN + 1 && meta.[1] = 0) "json-scale: parse 65537-member object (0 escPool bytes)"
+    let bigRoot = meta.[4]
+    checkCond passed failed (jsonCount bigNodes bigRoot = bigN) "json-scale: object count = 65537"
+    // Iterate all 65,537 members via checked JsonChildCursor
+    let mutable curBig = jsonChildrenBegin bigNodes bigRoot
+    let mutable vis = 0
+    while jsonCursorHasNext curBig do
+        vis <- vis + 1
+        curBig <- jsonChildrenNext bigNodes curBig
+    checkCond passed failed (vis = bigN && jsonCursorErr curBig = FD_OK) "json-scale: JsonChildCursor visits all 65537 members"
+    // Lookup the 65,537th key ("k65536") via linear checked lookup AND O(1) JsonObjIndex
+    let lastLinear = jsonBorrowedPropChecked bigNodes bigObjBuf bigObjLen bigEsc bigRoot "k65536"
+    checkCond passed failed (lastLinear >= 0 && jsonBorrowedTryAsInt64 bigNodes bigObjBuf bigObjLen lastLinear iVal = 1 && iVal.[0] = 65536) "json-scale: jsonBorrowedPropChecked resolves 65537th key k65536"
+    let bigIdx = jsonBorrowedObjIndexBuild bigNodes bigObjBuf bigEsc meta bigRoot
+    checkCond passed failed (bigIdx.Err = FD_OK && bigIdx.Count = bigN) "json-scale: JsonObjIndex built for 65537 members"
+    let idxFirst = jsonBorrowedObjIndexFind bigIdx bigNodes bigObjBuf bigObjLen bigEsc "k0"
+    let idxMid = jsonBorrowedObjIndexFind bigIdx bigNodes bigObjBuf bigObjLen bigEsc "k32768"
+    let idxLast = jsonBorrowedObjIndexFind bigIdx bigNodes bigObjBuf bigObjLen bigEsc "k65536"
+    let idxMiss = jsonBorrowedObjIndexFind bigIdx bigNodes bigObjBuf bigObjLen bigEsc "k65537"
+    checkCond passed failed (idxFirst >= 0 && idxMid >= 0 && idxLast = lastLinear && idxMiss = FD_ERR_NOT_FOUND) "json-scale: JsonObjIndex O(1) resolves k0, k32768, k65536 and rejects k65537"
+    // Serialize all 65,537 members and re-parse to verify zero truncation
+    let bigSerBuf : int array = Array.zeroCreate 1200000
+    let rcBigSer = jsonBorrowedSerializeChecked bigNodes bigObjBuf bigObjLen bigEsc bigRoot bigSerBuf outLen
+    checkCond passed failed (rcBigSer = FD_OK && outLen.[0] = bigObjLen) "json-scale: serializeChecked emits all 65537 members verbatim"
+    let rcBigRt = jsonParseBorrowed bigSerBuf outLen.[0] bigNodes bigSpans bigEsc meta
+    checkCond passed failed (rcBigRt = FD_OK && jsonCount bigNodes meta.[4] = bigN && jsonBorrowedTryAsInt64 bigNodes bigSerBuf outLen.[0] (jsonBorrowedPropChecked bigNodes bigSerBuf outLen.[0] bigEsc meta.[4] "k65536") iVal = 1 && iVal.[0] = 65536) "json-scale: 65537-member round-trip preserves k65536"
+    // Exercise legacy pooled entry points (jsonParseBytes, jsonProp, jsonSerialize) on the same 65,537-member fixture!
+    let bigPool : int array = Array.zeroCreate 1200000
+    let rcBigPool = jsonParseBytes bigObjBuf bigObjLen bigNodes bigPool meta
+    let poolRoot = meta.[4]
+    let poolLast = jsonProp bigNodes bigPool poolRoot "k65536"
+    let poolSerLen = jsonSerialize bigNodes bigPool poolRoot bigSerBuf
+    let rcPoolRt = jsonParseBytes bigSerBuf poolSerLen bigNodes bigPool meta
+    checkCond passed failed (rcBigPool = FD_OK && poolLast >= 0 && jsonTryAsInt64 bigNodes bigPool poolLast iVal = 1 && iVal.[0] = 65536) "json-scale: legacy pooled jsonProp resolves 65537th key k65536"
+    checkCond passed failed (poolSerLen = bigObjLen && rcPoolRt = FD_OK && jsonCount bigNodes meta.[4] = bigN && jsonTryAsInt64 bigNodes bigPool (jsonProp bigNodes bigPool meta.[4] "k65536") iVal = 1 && iVal.[0] = 65536) "json-scale: legacy pooled jsonSerialize emits all 65537 members verbatim"
+
+    // 65,537-element array via jsonItemChecked & serializeChecked
+    wPos.[0] <- 0
+    fdEmitByte bigObjBuf wPos 91
+    k <- 0
+    while k < bigN do
+        if k > 0 then fdEmitByte bigObjBuf wPos 44
+        fdEmitInt bigObjBuf wPos k
+        k <- k + 1
+    fdEmitByte bigObjBuf wPos 93
+    let bigArrLen = wPos.[0]
+    let rcArr = jsonParseBorrowed bigObjBuf bigArrLen bigNodes bigSpans bigEsc meta
+    let arrRoot = meta.[4]
+    let arrLast = jsonItemChecked bigNodes arrRoot 65536
+    let rcArrSer = jsonBorrowedSerializeChecked bigNodes bigObjBuf bigArrLen bigEsc arrRoot bigSerBuf outLen
+    checkCond passed failed (rcArr = FD_OK && jsonCount bigNodes arrRoot = bigN && arrLast >= 0 && jsonBorrowedTryAsInt64 bigNodes bigObjBuf bigArrLen arrLast iVal = 1 && iVal.[0] = 65536 && rcArrSer = FD_OK && outLen.[0] = bigArrLen) "json-scale: 65537-element array parse, index 65536, and serialize verbatim"
+
 let runTomlTests (passed: int array) (failed: int array) : unit =
     let nodes = tomlNodeSoaCreate 2048
     let textPool : int array = Array.zeroCreate 32768
@@ -361,6 +759,7 @@ let main () : int =
     let passed : int array = Array.zeroCreate 1
     let failed : int array = Array.zeroCreate 1
     runJsonTests passed failed
+    runJsonHardeningTests passed failed
     runTomlTests passed failed
     runCsvTests passed failed
     runYamlTests passed failed

@@ -16,10 +16,13 @@ let literal FD_ERR_INVALID_ESCAPE = -6
 let literal FD_ERR_INVALID_NUMBER = -7
 let literal FD_ERR_TAG_MISMATCH = -8
 let literal FD_ERR_SEALED_TABLE = -9
+let literal FD_ERR_CORRUPT = -10
+let literal FD_ERR_OUTPUT_FULL = -11
+let literal FD_ERR_NOT_FOUND = -12
 
-// Proof-first error code disjointness (0 runtime ops)
+// Proof-first error code disjointness across all 13 codes (0 runtime ops)
 prove fd_err_codes_distinct =
-    ensure (FD_OK = 0 && FD_ERR_SYNTAX < 0 && FD_ERR_EOF < FD_ERR_SYNTAX && FD_ERR_OVERFLOW < FD_ERR_EOF && FD_ERR_SEALED_TABLE < FD_ERR_TAG_MISMATCH)
+    ensure (FD_OK = 0 && FD_ERR_SYNTAX < FD_OK && FD_ERR_EOF < FD_ERR_SYNTAX && FD_ERR_OVERFLOW < FD_ERR_EOF && FD_ERR_DUPLICATE < FD_ERR_OVERFLOW && FD_ERR_DEPTH < FD_ERR_DUPLICATE && FD_ERR_INVALID_ESCAPE < FD_ERR_DEPTH && FD_ERR_INVALID_NUMBER < FD_ERR_INVALID_ESCAPE && FD_ERR_TAG_MISMATCH < FD_ERR_INVALID_NUMBER && FD_ERR_SEALED_TABLE < FD_ERR_TAG_MISMATCH && FD_ERR_CORRUPT < FD_ERR_SEALED_TABLE && FD_ERR_OUTPUT_FULL < FD_ERR_CORRUPT && FD_ERR_NOT_FOUND < FD_ERR_OUTPUT_FULL)
 
 // ASCII predicates
 let fdIsDigit (b: int) : bool = b >= 48 && b <= 57
@@ -61,17 +64,17 @@ let fdStrToBytes (s: string) : int array =
         i <- i + 1
     buf
 
-/// Convert slice `buf.[off .. off + len - 1]` into a `string` (safe clamping).
+/// Convert slice `buf.[off .. off + len - 1]` into a `string` (overflow-safe bounds check).
 let fdSliceToStr (buf: int array) (off: int) (len: int) : string =
-    if len <= 0 || off < 0 || off + len > buf.Length then ""
+    if len <= 0 || off < 0 || off > buf.Length || len > buf.Length - off then ""
     else
         let tmp : int array = Array.zeroCreate len
         Array.blit buf off tmp 0 len
         String.fromBytes tmp
 
-/// Compare two byte slices for exact byte equality.
+/// Compare two byte slices for exact byte equality (overflow-safe bounds check).
 let fdBytesEq (a: int array) (ao: int) (al: int) (b: int array) (bo: int) (bl: int) : bool =
-    if al <> bl || al < 0 || ao < 0 || bo < 0 || ao + al > a.Length || bo + bl > b.Length then false
+    if al <> bl || al < 0 || ao < 0 || bo < 0 || ao > a.Length || al > a.Length - ao || bo > b.Length || bl > b.Length - bo then false
     else
         let mutable i = 0
         let mutable eq = true
@@ -82,10 +85,10 @@ let fdBytesEq (a: int array) (ao: int) (al: int) (b: int array) (bo: int) (bl: i
             i <- i + 1
         eq
 
-/// Compare byte slice `buf.[off .. off + len - 1]` against string literal `lit`.
+/// Compare byte slice `buf.[off .. off + len - 1]` against string literal `lit` (overflow-safe bounds check).
 let fdBytesEqStr (buf: int array) (off: int) (len: int) (lit: string) : bool =
     let n = lit.Length
-    if len <> n || off < 0 || off + len > buf.Length then false
+    if len <> n || len < 0 || off < 0 || off > buf.Length || len > buf.Length - off then false
     else
         let mutable i = 0
         let mutable eq = true
@@ -96,10 +99,10 @@ let fdBytesEqStr (buf: int array) (off: int) (len: int) (lit: string) : bool =
             i <- i + 1
         eq
 
-/// Check whether `buf` at `pos` starts with string literal `lit` within `[0 .. srcLen)`.
+/// Check whether `buf` at `pos` starts with string literal `lit` within `[0 .. srcLen)` (overflow-safe bounds check).
 let fdStartsWithStr (buf: int array) (pos: int) (srcLen: int) (lit: string) : bool =
     let n = lit.Length
-    if pos < 0 || pos + n > srcLen || pos + n > buf.Length then false
+    if pos < 0 || srcLen < 0 || srcLen > buf.Length || pos > srcLen || n > srcLen - pos then false
     else
         let mutable i = 0
         let mutable ok = true
@@ -113,7 +116,7 @@ let fdStartsWithStr (buf: int array) (pos: int) (srcLen: int) (lit: string) : bo
 /// FNV-1a 64-bit hash over byte slice (for deterministic parity checks & key hashing).
 let fdFnv1aSlice (buf: int array) (off: int) (len: int) : int =
     let mutable h = -3750763034362895579
-    if off >= 0 && len > 0 && off + len <= buf.Length then
+    if off >= 0 && len > 0 && off <= buf.Length && len <= buf.Length - off then
         let mutable i = 0
         while i < len do
             invariant (0 <= i && i <= len)
@@ -216,20 +219,27 @@ let fdScanJsonPlainRun (buf: int array) (startPos: int) (srcLen: int) : int =
 
 // =========================================================================
 // Pooled Byte-Buffer Output Writer (Zero intermediate string allocations!)
+// Checked (`fdTryEmit*`) writers fail closed with `FD_ERR_OUTPUT_FULL` or
+// `FD_ERR_CORRUPT`; legacy `fdEmit*` helpers delegate to them.
 // =========================================================================
 
-let fdEmitByte (out: int array) (pos: int array) (b: int) : unit =
+let fdTryEmitByte (out: int array) (pos: int array) (b: int) : int =
     require (pos.Length >= 1)
     let p = pos.[0]
     if p >= 0 && p < out.Length then
         out.[p] <- b &&& 255
         pos.[0] <- p + 1
+        FD_OK
+    else
+        FD_ERR_OUTPUT_FULL
 
-let fdEmitStr (out: int array) (pos: int array) (s: string) : unit =
+let fdTryEmitStr (out: int array) (pos: int array) (s: string) : int =
     require (pos.Length >= 1)
     let n = s.Length
     let p = pos.[0]
-    if p >= 0 && n > 0 && p + n <= out.Length then
+    if p < 0 || p > out.Length || n > out.Length - p then
+        FD_ERR_OUTPUT_FULL
+    else
         let mutable i = 0
         while i < n do
             invariant (0 <= i && i <= n)
@@ -237,13 +247,67 @@ let fdEmitStr (out: int array) (pos: int array) (s: string) : unit =
             out.[p + i] <- int s.[i]
             i <- i + 1
         pos.[0] <- p + n
+        FD_OK
+
+let fdTryEmitSlice (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : int =
+    require (pos.Length >= 1)
+    let p = pos.[0]
+    if len < 0 || off < 0 || off > src.Length || len > src.Length - off then
+        FD_ERR_CORRUPT
+    elif p < 0 || p > out.Length || len > out.Length - p then
+        FD_ERR_OUTPUT_FULL
+    else
+        if len > 0 then
+            Array.blit src off out p len
+            pos.[0] <- p + len
+        FD_OK
+
+let fdTryEmitUtf8 (out: int array) (pos: int array) (cp: int) : int =
+    require (pos.Length >= 1)
+    let p = pos.[0]
+    if cp >= 0 && cp <= 127 then
+        fdTryEmitByte out pos cp
+    elif cp >= 128 && cp <= 2047 then
+        if p < 0 || p > out.Length || 2 > out.Length - p then FD_ERR_OUTPUT_FULL
+        else
+            out.[p] <- (192 ||| (cp >>> 6)) &&& 255
+            out.[p + 1] <- (128 ||| (cp &&& 63)) &&& 255
+            pos.[0] <- p + 2
+            FD_OK
+    elif cp >= 2048 && cp <= 65535 && (cp < 55296 || cp > 57343) then
+        if p < 0 || p > out.Length || 3 > out.Length - p then FD_ERR_OUTPUT_FULL
+        else
+            out.[p] <- (224 ||| (cp >>> 12)) &&& 255
+            out.[p + 1] <- (128 ||| ((cp >>> 6) &&& 63)) &&& 255
+            out.[p + 2] <- (128 ||| (cp &&& 63)) &&& 255
+            pos.[0] <- p + 3
+            FD_OK
+    elif cp >= 65536 && cp <= 1114111 then
+        if p < 0 || p > out.Length || 4 > out.Length - p then FD_ERR_OUTPUT_FULL
+        else
+            out.[p] <- (240 ||| (cp >>> 18)) &&& 255
+            out.[p + 1] <- (128 ||| ((cp >>> 12) &&& 63)) &&& 255
+            out.[p + 2] <- (128 ||| ((cp >>> 6) &&& 63)) &&& 255
+            out.[p + 3] <- (128 ||| (cp &&& 63)) &&& 255
+            pos.[0] <- p + 4
+            FD_OK
+    else
+        FD_ERR_INVALID_ESCAPE
+
+let fdEmitByte (out: int array) (pos: int array) (b: int) : unit =
+    require (pos.Length >= 1)
+    let _ = fdTryEmitByte out pos b
+    ()
+
+let fdEmitStr (out: int array) (pos: int array) (s: string) : unit =
+    require (pos.Length >= 1)
+    let _ = fdTryEmitStr out pos s
+    ()
 
 let fdEmitSlice (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
     require (pos.Length >= 1)
-    let p = pos.[0]
-    if p >= 0 && len > 0 && off >= 0 && off + len <= src.Length && p + len <= out.Length then
-        Array.blit src off out p len
-        pos.[0] <- p + len
+    let _ = fdTryEmitSlice out pos src off len
+    ()
 
 /// Emit exact signed 64-bit integer decimal spelling (handles INT64_MIN `-9223372036854775808` safely!).
 let fdEmitInt (out: int array) (pos: int array) (v: int) : unit =
@@ -282,27 +346,16 @@ let fdEmitInt (out: int array) (pos: int array) (v: int) : unit =
 /// Encode Unicode codepoint `cp` as UTF-8 bytes into `out.[pos.[0]..]`.
 let fdEmitUtf8 (out: int array) (pos: int array) (cp: int) : unit =
     require (pos.Length >= 1)
-    if cp >= 0 && cp <= 127 then
-        fdEmitByte out pos cp
-    elif cp >= 128 && cp <= 2047 then
-        fdEmitByte out pos (192 ||| (cp >>> 6))
-        fdEmitByte out pos (128 ||| (cp &&& 63))
-    elif cp >= 2048 && cp <= 65535 then
-        fdEmitByte out pos (224 ||| (cp >>> 12))
-        fdEmitByte out pos (128 ||| ((cp >>> 6) &&& 63))
-        fdEmitByte out pos (128 ||| (cp &&& 63))
-    elif cp >= 65536 && cp <= 1114111 then
-        fdEmitByte out pos (240 ||| (cp >>> 18))
-        fdEmitByte out pos (128 ||| ((cp >>> 12) &&& 63))
-        fdEmitByte out pos (128 ||| ((cp >>> 6) &&& 63))
-        fdEmitByte out pos (128 ||| (cp &&& 63))
+    let _ = fdTryEmitUtf8 out pos cp
+    ()
 
 /// Append slice `src.[off..off+len-1]` into text pool `pool` (meta slot `meta.[1]` = text bytes) and return offset.
 let fdPoolCopySlice (pool: int array) (poolPos: int array) (src: int array) (off: int) (len: int) : int =
     require (poolPos.Length >= 1)
     let p = poolPos.[0]
-    if len <= 0 then p
-    elif p >= 0 && off >= 0 && off + len <= src.Length && p + len <= pool.Length then
+    if len < 0 then -1
+    elif len = 0 then p
+    elif p >= 0 && off >= 0 && off <= src.Length && len <= src.Length - off && p <= pool.Length && len <= pool.Length - p then
         Array.blit src off pool p len
         poolPos.[0] <- p + len
         p
@@ -312,7 +365,7 @@ let fdPoolCopySlice (pool: int array) (poolPos: int array) (src: int array) (off
 /// Returns `1` on success (storing value in `outVal.[0]`), `0` on invalid syntax or overflow.
 let fdTryParseInt64Slice (buf: int array) (off: int) (len: int) (outVal: int array) : int =
     require (outVal.Length >= 1)
-    if len <= 0 || off < 0 || off + len > buf.Length then 0
+    if len <= 0 || off < 0 || off > buf.Length || len > buf.Length - off then 0
     else
         let mutable i = 0
         let mutable isNeg = false
@@ -323,7 +376,8 @@ let fdTryParseInt64Slice (buf: int array) (off: int) (len: int) (outVal: int arr
             i <- 1
         if i >= len then 0
         else
-            // Exact signed 64-bit overflow guard (handles INT64_MIN `-9223372036854775808` without per-digit division)
+            // Exact signed 64-bit overflow guard (handles INT64_MIN `-9223372036854775808` safely;
+            // rejects trailing digits after INT64_MIN wrap via `acc < 0` check!).
             let cutoff = 922337203685477580
             let cutLim = if isNeg then 8 else 7
             let mutable acc = 0
@@ -335,7 +389,7 @@ let fdTryParseInt64Slice (buf: int array) (off: int) (len: int) (outVal: int arr
                     ok <- false
                 else
                     let d = b - 48
-                    if acc > cutoff || (acc = cutoff && d > cutLim) then
+                    if acc < 0 || acc > cutoff || (acc = cutoff && d > cutLim) then
                         ok <- false
                     else
                         acc <- acc * 10 + d
