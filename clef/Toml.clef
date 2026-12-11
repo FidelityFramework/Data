@@ -17,27 +17,26 @@ open Fidelity.Data.SpanScanner
 //     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
 // =========================================================================
 
-let [<Literal>] TOML_STRING = 0
-let [<Literal>] TOML_INT = 1
-let [<Literal>] TOML_FLOAT = 2
-let [<Literal>] TOML_BOOL = 3
-let [<Literal>] TOML_OFFSET_DT = 4
-let [<Literal>] TOML_LOCAL_DT = 5
-let [<Literal>] TOML_LOCAL_DATE = 6
-let [<Literal>] TOML_LOCAL_TIME = 7
-let [<Literal>] TOML_ARRAY = 8
-let [<Literal>] TOML_INLINE_TABLE = 9
-let [<Literal>] TOML_TABLE = 10
+let literal TOML_STRING = 0
+let literal TOML_INT = 1
+let literal TOML_FLOAT = 2
+let literal TOML_BOOL = 3
+let literal TOML_OFFSET_DT = 4
+let literal TOML_LOCAL_DT = 5
+let literal TOML_LOCAL_DATE = 6
+let literal TOML_LOCAL_TIME = 7
+let literal TOML_ARRAY = 8
+let literal TOML_INLINE_TABLE = 9
+let literal TOML_TABLE = 10
 
-let [<Literal>] TOML_NODE_COLS = 8
-let [<Literal>] TOML_KEYSEG_COLS = 2
-let [<Literal>] TOML_MAX_DEPTH = 64
-let [<Literal>] TOML_FLAG_SEALED = 1
-let [<Literal>] TOML_FLAG_EXPLICIT = 2
-let [<Literal>] TOML_FLAG_AOT = 4
+let literal TOML_NODE_COLS = 8
+let literal TOML_KEYSEG_COLS = 2
+let literal TOML_MAX_DEPTH = 64
+let literal TOML_FLAG_SEALED = 1
+let literal TOML_FLAG_EXPLICIT = 2
+let literal TOML_FLAG_AOT = 4
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type TomlNodeSoA =
+type TomlNodeSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       Data0: View<int>
       Data1: View<int>
@@ -48,8 +47,7 @@ type TomlNodeSoA =
       Aux: View<int> }
     invariant (Data0.Length = Kind.Length && Data1.Length = Kind.Length && KeyOff.Length = Kind.Length && KeyLen.Length = Kind.Length && NextSib.Length = Kind.Length && Flags.Length = Kind.Length && Aux.Length = Kind.Length)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type TomlKeySegSoA =
+type TomlKeySegSoA : struct(alignment = CacheLine) =
     { Off: View<int>
       Len: View<int> }
     invariant (Len.Length = Off.Length && View.disjoint Off Len)

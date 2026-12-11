@@ -6,16 +6,16 @@ module Fidelity.Data.SpanScanner
 // =========================================================================
 
 // Common error codes (0 = OK, negative = error)
-let [<Literal>] FD_OK = 0
-let [<Literal>] FD_ERR_SYNTAX = -1
-let [<Literal>] FD_ERR_EOF = -2
-let [<Literal>] FD_ERR_OVERFLOW = -3
-let [<Literal>] FD_ERR_DUPLICATE = -4
-let [<Literal>] FD_ERR_DEPTH = -5
-let [<Literal>] FD_ERR_INVALID_ESCAPE = -6
-let [<Literal>] FD_ERR_INVALID_NUMBER = -7
-let [<Literal>] FD_ERR_TAG_MISMATCH = -8
-let [<Literal>] FD_ERR_SEALED_TABLE = -9
+let literal FD_OK = 0
+let literal FD_ERR_SYNTAX = -1
+let literal FD_ERR_EOF = -2
+let literal FD_ERR_OVERFLOW = -3
+let literal FD_ERR_DUPLICATE = -4
+let literal FD_ERR_DEPTH = -5
+let literal FD_ERR_INVALID_ESCAPE = -6
+let literal FD_ERR_INVALID_NUMBER = -7
+let literal FD_ERR_TAG_MISMATCH = -8
+let literal FD_ERR_SEALED_TABLE = -9
 
 // Proof-first error code disjointness (0 runtime ops)
 prove fd_err_codes_distinct =

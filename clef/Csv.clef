@@ -11,17 +11,15 @@ open Fidelity.Data.SpanScanner
 //     meta: [0]=rowCnt, [1]=fieldCnt, [2]=textLen, [3]=errCode, [4]=hasHeaders (0|1)
 // =========================================================================
 
-let [<Literal>] CSV_ROW_COLS = 2
-let [<Literal>] CSV_FLD_COLS = 2
+let literal CSV_ROW_COLS = 2
+let literal CSV_FLD_COLS = 2
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CsvRowSoA =
+type CsvRowSoA : struct(alignment = CacheLine) =
     { FirstFld: View<int>
       FldCnt: View<int> }
     invariant (FldCnt.Length = FirstFld.Length && View.disjoint FirstFld FldCnt)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type CsvFldSoA =
+type CsvFldSoA : struct(alignment = CacheLine) =
     { Off: View<int>
       Len: View<int> }
     invariant (Len.Length = Off.Length && View.disjoint Off Len)

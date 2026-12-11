@@ -17,16 +17,15 @@ open Fidelity.Data.SpanScanner
 //     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
 // =========================================================================
 
-let [<Literal>] YAML_NULL = 0
-let [<Literal>] YAML_SCALAR = 1
-let [<Literal>] YAML_SEQUENCE = 2
-let [<Literal>] YAML_MAPPING = 3
+let literal YAML_NULL = 0
+let literal YAML_SCALAR = 1
+let literal YAML_SEQUENCE = 2
+let literal YAML_MAPPING = 3
 
-let [<Literal>] YAML_NODE_COLS = 6
-let [<Literal>] YAML_MAX_DEPTH = 64
+let literal YAML_NODE_COLS = 6
+let literal YAML_MAX_DEPTH = 64
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type YamlNodeSoA =
+type YamlNodeSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       Data0: View<int>
       Data1: View<int>

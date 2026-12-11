@@ -14,18 +14,17 @@ open Fidelity.Data.SpanScanner
 //     meta: [0]=nodeCnt, [1]=attrCnt, [2]=textLen, [3]=errCode, [4]=errPos, [5]=rootId
 // =========================================================================
 
-let [<Literal>] XML_ELEMENT = 0
-let [<Literal>] XML_TEXT = 1
-let [<Literal>] XML_CDATA = 2
-let [<Literal>] XML_COMMENT = 3
-let [<Literal>] XML_PI = 4
+let literal XML_ELEMENT = 0
+let literal XML_TEXT = 1
+let literal XML_CDATA = 2
+let literal XML_COMMENT = 3
+let literal XML_PI = 4
 
-let [<Literal>] XML_NODE_COLS = 8
-let [<Literal>] XML_ATTR_COLS = 4
-let [<Literal>] XML_MAX_DEPTH = 64
+let literal XML_NODE_COLS = 8
+let literal XML_ATTR_COLS = 4
+let literal XML_MAX_DEPTH = 64
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type XmlNodeSoA =
+type XmlNodeSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       NameOff: View<int>
       NameLen: View<int>
@@ -36,8 +35,7 @@ type XmlNodeSoA =
       NextSib: View<int> }
     invariant (NameOff.Length = Kind.Length && NameLen.Length = Kind.Length && FirstAttr.Length = Kind.Length && AttrCnt.Length = Kind.Length && FirstChild.Length = Kind.Length && ChildCnt.Length = Kind.Length && NextSib.Length = Kind.Length)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type XmlAttrSoA =
+type XmlAttrSoA : struct(alignment = CacheLine) =
     { NameOff: View<int>
       NameLen: View<int>
       ValOff: View<int>

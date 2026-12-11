@@ -16,18 +16,17 @@ open Fidelity.Data.SpanScanner
 //     meta: [0]=nodeCnt, [1]=textLen, [2]=errCode, [3]=errPos, [4]=rootId
 // =========================================================================
 
-let [<Literal>] JSON_NULL = 0
-let [<Literal>] JSON_BOOL = 1
-let [<Literal>] JSON_NUM_LIT = 2
-let [<Literal>] JSON_STRING = 3
-let [<Literal>] JSON_ARRAY = 4
-let [<Literal>] JSON_OBJECT = 5
+let literal JSON_NULL = 0
+let literal JSON_BOOL = 1
+let literal JSON_NUM_LIT = 2
+let literal JSON_STRING = 3
+let literal JSON_ARRAY = 4
+let literal JSON_OBJECT = 5
 
-let [<Literal>] JSON_NODE_COLS = 6
-let [<Literal>] JSON_MAX_DEPTH = 128
+let literal JSON_NODE_COLS = 6
+let literal JSON_MAX_DEPTH = 128
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type JsonNodeSoA =
+type JsonNodeSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       Data0: View<int>
       Data1: View<int>

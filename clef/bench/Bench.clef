@@ -10,10 +10,10 @@ open Fidelity.Data.Xml
 open Fidelity.Data.Markdown
 
 [<FidelityExtern("kernel32", "QueryPerformanceCounter", Ret = Sint32)>]
-val w_qpc ([<ByRef(WriteOnly); Abi(Sint64)>] outTick: int array) : int
+val w_qpc ([<Abi(Sint64)>] outTick: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "QueryPerformanceFrequency", Ret = Sint32)>]
-val w_qpf ([<ByRef(WriteOnly); Abi(Sint64)>] outFreq: int array) : int
+val w_qpf ([<Abi(Sint64)>] outFreq: outref<int array>) : int
 
 let printRow (label: string) (iters: int) (bytes: int) (elapsedUs: int) (acc: int) : unit =
     let usX100 = if iters > 0 then (elapsedUs * 100) / iters else 0

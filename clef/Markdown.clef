@@ -34,79 +34,78 @@ open Fidelity.Data.SpanScanner
 // =========================================================================
 
 // Block node kinds (0..19)
-let [<Literal>] MD_DOCUMENT = 0
-let [<Literal>] MD_FRONTMATTER = 1
-let [<Literal>] MD_HEADING = 2
-let [<Literal>] MD_PARAGRAPH = 3
-let [<Literal>] MD_THEMATIC_BREAK = 4
-let [<Literal>] MD_CODE_BLOCK = 5
-let [<Literal>] MD_BLOCKQUOTE = 6
-let [<Literal>] MD_ALERT = 7
-let [<Literal>] MD_LIST = 8
-let [<Literal>] MD_LIST_ITEM = 9
-let [<Literal>] MD_TABLE = 10
-let [<Literal>] MD_TABLE_HEAD = 11
-let [<Literal>] MD_TABLE_ROW = 12
-let [<Literal>] MD_TABLE_CELL = 13
-let [<Literal>] MD_HTML_BLOCK = 14
-let [<Literal>] MD_LINK_DEF = 15
-let [<Literal>] MD_FOOTNOTE_DEF = 16
-let [<Literal>] MD_DIRECTIVE_CONTAINER = 17
-let [<Literal>] MD_DIRECTIVE_LEAF = 18
-let [<Literal>] MD_MATH_BLOCK = 19
+let literal MD_DOCUMENT = 0
+let literal MD_FRONTMATTER = 1
+let literal MD_HEADING = 2
+let literal MD_PARAGRAPH = 3
+let literal MD_THEMATIC_BREAK = 4
+let literal MD_CODE_BLOCK = 5
+let literal MD_BLOCKQUOTE = 6
+let literal MD_ALERT = 7
+let literal MD_LIST = 8
+let literal MD_LIST_ITEM = 9
+let literal MD_TABLE = 10
+let literal MD_TABLE_HEAD = 11
+let literal MD_TABLE_ROW = 12
+let literal MD_TABLE_CELL = 13
+let literal MD_HTML_BLOCK = 14
+let literal MD_LINK_DEF = 15
+let literal MD_FOOTNOTE_DEF = 16
+let literal MD_DIRECTIVE_CONTAINER = 17
+let literal MD_DIRECTIVE_LEAF = 18
+let literal MD_MATH_BLOCK = 19
 
 // Inline & auxiliary node kinds (20..36)
-let [<Literal>] MD_TEXT = 20
-let [<Literal>] MD_SOFT_BREAK = 21
-let [<Literal>] MD_HARD_BREAK = 22
-let [<Literal>] MD_CODE_SPAN = 23
-let [<Literal>] MD_EMPHASIS = 24
-let [<Literal>] MD_STRONG = 25
-let [<Literal>] MD_STRIKETHROUGH = 26
-let [<Literal>] MD_LINK = 27
-let [<Literal>] MD_IMAGE = 28
-let [<Literal>] MD_LINK_REF = 29
-let [<Literal>] MD_IMAGE_REF = 30
-let [<Literal>] MD_AUTOLINK = 31
-let [<Literal>] MD_HTML_INLINE = 32
-let [<Literal>] MD_FOOTNOTE_REF = 33
-let [<Literal>] MD_DIRECTIVE_INLINE = 34
-let [<Literal>] MD_DIRECTIVE_LABEL = 35
-let [<Literal>] MD_MATH_INLINE = 36
+let literal MD_TEXT = 20
+let literal MD_SOFT_BREAK = 21
+let literal MD_HARD_BREAK = 22
+let literal MD_CODE_SPAN = 23
+let literal MD_EMPHASIS = 24
+let literal MD_STRONG = 25
+let literal MD_STRIKETHROUGH = 26
+let literal MD_LINK = 27
+let literal MD_IMAGE = 28
+let literal MD_LINK_REF = 29
+let literal MD_IMAGE_REF = 30
+let literal MD_AUTOLINK = 31
+let literal MD_HTML_INLINE = 32
+let literal MD_FOOTNOTE_REF = 33
+let literal MD_DIRECTIVE_INLINE = 34
+let literal MD_DIRECTIVE_LABEL = 35
+let literal MD_MATH_INLINE = 36
 
 // GitHub alert kinds (stored in data0 of MD_ALERT)
-let [<Literal>] MD_ALERT_NONE = 0
-let [<Literal>] MD_ALERT_NOTE = 1
-let [<Literal>] MD_ALERT_TIP = 2
-let [<Literal>] MD_ALERT_IMPORTANT = 3
-let [<Literal>] MD_ALERT_WARNING = 4
-let [<Literal>] MD_ALERT_CAUTION = 5
+let literal MD_ALERT_NONE = 0
+let literal MD_ALERT_NOTE = 1
+let literal MD_ALERT_TIP = 2
+let literal MD_ALERT_IMPORTANT = 3
+let literal MD_ALERT_WARNING = 4
+let literal MD_ALERT_CAUTION = 5
 
 // GFM table column alignment (stored in data0 of MD_TABLE_CELL)
-let [<Literal>] MD_ALIGN_NONE = 0
-let [<Literal>] MD_ALIGN_LEFT = 1
-let [<Literal>] MD_ALIGN_CENTER = 2
-let [<Literal>] MD_ALIGN_RIGHT = 3
+let literal MD_ALIGN_NONE = 0
+let literal MD_ALIGN_LEFT = 1
+let literal MD_ALIGN_CENTER = 2
+let literal MD_ALIGN_RIGHT = 3
 
 // Task list item states (stored in data0 of MD_LIST_ITEM)
-let [<Literal>] MD_TASK_NONE = 0
-let [<Literal>] MD_TASK_UNCHECKED = 1
-let [<Literal>] MD_TASK_CHECKED = 2
+let literal MD_TASK_NONE = 0
+let literal MD_TASK_UNCHECKED = 1
+let literal MD_TASK_CHECKED = 2
 
 // Hypergraph cross-reference edge kinds (stored in edges.[e*4 + 0])
-let [<Literal>] MD_EDGE_LINK_REF = 1
-let [<Literal>] MD_EDGE_FOOTNOTE_REF = 2
-let [<Literal>] MD_EDGE_HEADING_ANCHOR = 3
-let [<Literal>] MD_EDGE_DIRECTIVE_ANCHOR = 4
+let literal MD_EDGE_LINK_REF = 1
+let literal MD_EDGE_FOOTNOTE_REF = 2
+let literal MD_EDGE_HEADING_ANCHOR = 3
+let literal MD_EDGE_DIRECTIVE_ANCHOR = 4
 
 // RFC 0007 Arena-backed StructOfArrays layout & safety bounds
-let [<Literal>] MD_NODE_COLS = 11
-let [<Literal>] MD_ATTR_COLS = 4
-let [<Literal>] MD_EDGE_COLS = 4
-let [<Literal>] MD_MAX_DEPTH = 32
+let literal MD_NODE_COLS = 11
+let literal MD_ATTR_COLS = 4
+let literal MD_EDGE_COLS = 4
+let literal MD_MAX_DEPTH = 32
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type MdNodeCoreSoA =
+type MdNodeCoreSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       D0: View<int>
       D1: View<int>
@@ -115,8 +114,7 @@ type MdNodeCoreSoA =
       FirstAttr: View<int> }
     invariant (D0.Length = Kind.Length && D1.Length = Kind.Length && A0.Length = Kind.Length && A1.Length = Kind.Length && FirstAttr.Length = Kind.Length && View.disjoint Kind D0 && View.disjoint Kind D1 && View.disjoint Kind A0 && View.disjoint Kind A1 && View.disjoint Kind FirstAttr && View.disjoint D0 D1 && View.disjoint D0 A0 && View.disjoint D0 A1 && View.disjoint D0 FirstAttr && View.disjoint D1 A0 && View.disjoint D1 A1 && View.disjoint D1 FirstAttr && View.disjoint A0 A1 && View.disjoint A0 FirstAttr && View.disjoint A1 FirstAttr)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type MdNodeTreeSoA =
+type MdNodeTreeSoA : struct(alignment = CacheLine) =
     { AttrCnt: View<int>
       FirstChild: View<int>
       ChildCnt: View<int>
@@ -124,21 +122,18 @@ type MdNodeTreeSoA =
       LastChild: View<int> }
     invariant (FirstChild.Length = AttrCnt.Length && ChildCnt.Length = AttrCnt.Length && NextSib.Length = AttrCnt.Length && LastChild.Length = AttrCnt.Length && View.disjoint AttrCnt FirstChild && View.disjoint AttrCnt ChildCnt && View.disjoint AttrCnt NextSib && View.disjoint AttrCnt LastChild && View.disjoint FirstChild ChildCnt && View.disjoint FirstChild NextSib && View.disjoint FirstChild LastChild && View.disjoint ChildCnt NextSib && View.disjoint ChildCnt LastChild && View.disjoint NextSib LastChild)
 
-[<Struct>]
-type MdNodeSoA =
+type MdNodeSoA : struct =
     { Core: MdNodeCoreSoA
       Tree: MdNodeTreeSoA }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type MdAttrSoA =
+type MdAttrSoA : struct(alignment = CacheLine) =
     { NameOff: View<int>
       NameLen: View<int>
       ValOff: View<int>
       ValLen: View<int> }
     invariant (NameLen.Length = NameOff.Length && ValOff.Length = NameOff.Length && ValLen.Length = NameOff.Length && View.disjoint NameOff NameLen && View.disjoint NameOff ValOff && View.disjoint NameOff ValLen && View.disjoint NameLen ValOff && View.disjoint NameLen ValLen && View.disjoint ValOff ValLen)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type MdEdgeSoA =
+type MdEdgeSoA : struct(alignment = CacheLine) =
     { Kind: View<int>
       Src: View<int>
       Dst: View<int>
