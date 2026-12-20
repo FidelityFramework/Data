@@ -34,8 +34,10 @@ type YamlNodeSoA : struct(alignment = CacheLine) =
       NextSib: View<int> }
     invariant (Data0.Length = Kind.Length && Data1.Length = Kind.Length && KeyOff.Length = Kind.Length && KeyLen.Length = Kind.Length && NextSib.Length = Kind.Length && View.disjoint Kind Data0 && View.disjoint Kind Data1 && View.disjoint Kind KeyOff && View.disjoint Kind KeyLen && View.disjoint Kind NextSib && View.disjoint Data0 Data1 && View.disjoint Data0 KeyOff && View.disjoint Data0 KeyLen && View.disjoint Data0 NextSib && View.disjoint Data1 KeyOff && View.disjoint Data1 KeyLen && View.disjoint Data1 NextSib && View.disjoint KeyOff KeyLen && View.disjoint KeyOff NextSib && View.disjoint KeyLen NextSib)
 
+let literal YAML_NODE_MAX_ROWS = FD_COLUMN_WORDS / YAML_NODE_COLS - 8
+
 let yamlNodeSoaCreate (cap: int) : YamlNodeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > YAML_NODE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * YAML_NODE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n

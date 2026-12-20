@@ -6,6 +6,12 @@ module Fidelity.Data.SpanScanner
 // =========================================================================
 
 // Common error codes (0 = OK, negative = error)
+/// A byte extent must fit the signed carrier. Each parser reserves 16
+/// extra words and eight words of alignment slack per column. An empty
+/// store reports exhaustion through the parser's usual FD_ERR_OVERFLOW.
+/// @spec-rule: rule.width-inference.no-silent-overflow@0234, rule.arena.alloc-capacity-required@0223
+let literal FD_COLUMN_WORDS = 1152921504606846975 - 16
+
 let literal FD_OK = 0
 let literal FD_ERR_SYNTAX = -1
 let literal FD_ERR_EOF = -2

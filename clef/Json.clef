@@ -69,8 +69,10 @@ type JsonObjIndex : struct =
       Err: int }
     invariant (Hashes.Length = Slots.Length && View.disjoint Slots Hashes)
 
+let literal JSON_NODE_MAX_ROWS = FD_COLUMN_WORDS / JSON_NODE_COLS - 8
+
 let jsonNodeSoaCreate (cap: int) : JsonNodeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > JSON_NODE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * JSON_NODE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -85,8 +87,10 @@ let jsonNodeSoaCreate (cap: int) : JsonNodeSoA =
       KeyLen = c4
       NextSib = c5 }
 
+let literal JSON_SPAN_MAX_ROWS = FD_COLUMN_WORDS / JSON_SPAN_COLS - 8
+
 let jsonSpanSoaCreate (cap: int) : JsonSpanSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > JSON_SPAN_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * JSON_SPAN_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -1099,7 +1103,7 @@ let jsonObjIndexBuildBounded (nodes: JsonNodeSoA) (nodeCount: int) (textPool: in
         else
             let cnt = nodes.Data1.[objId]
             let cap = jsonNextPow2Cap cnt
-            if cap < 16 then
+            if cap < 16 || cap > 1073741824 then
                 jsonObjIndexError objId FD_ERR_OVERFLOW
             else
                 let a = Arena.create ((cap + 8) * 2 + 16)
@@ -1164,7 +1168,7 @@ let jsonBorrowedObjIndexBuildBounded (nodes: JsonNodeSoA) (nodeCount: int) (src:
         else
             let cnt = nodes.Data1.[objId]
             let cap = jsonNextPow2Cap cnt
-            if cap < 16 then
+            if cap < 16 || cap > 1073741824 then
                 jsonObjIndexError objId FD_ERR_OVERFLOW
             else
                 let a = Arena.create ((cap + 8) * 2 + 16)

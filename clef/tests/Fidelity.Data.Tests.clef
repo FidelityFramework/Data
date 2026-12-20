@@ -38,7 +38,10 @@ let runJsonTests (passed: int array) (failed: int array) : unit =
     let arrId = jsonProp nodes textPool r1 "arr"
     checkCond passed failed (jsonCount nodes arrId = 3 && jsonTryAsInt64 nodes textPool (jsonItem nodes arrId 2) iVal = 1 && iVal.[0] = 3) "json: array indexing"
     let uStr = jsonAsString nodes textPool (jsonProp nodes textPool r1 "u")
-    checkCond passed failed (uStr.Length = 5 && int uStr.[0] = 65 && int uStr.[1] = 240 && int uStr.[2] = 159 && int uStr.[3] = 152 && int uStr.[4] = 128) "json: unicode + surrogate pair UTF-8"
+    // @spec-test: rule.string.length-semantics@0219, rule.string.treated-as-array@0068, rule.string.byte-conversions.snapshot@0219
+    checkCond passed failed (String.charLength uStr = 2 && String.byteLength uStr = 5 && int uStr.[0] = 65 && int uStr.[1] = 128512) "json: decoded surrogate pair is one Unicode scalar"
+    let utf = String.toBytes uStr
+    checkCond passed failed (utf.Length = 5 && utf.[0] = 65 && utf.[1] = 240 && utf.[2] = 159 && utf.[3] = 152 && utf.[4] = 128) "json: unicode + surrogate pair UTF-8"
 
     // 2. Round-trip serialization preserves exact numbers & escapes
     let sLen = jsonSerialize nodes textPool r1 outBuf
@@ -177,11 +180,13 @@ let runJsonHardeningTests (passed: int array) (failed: int array) : unit =
     let fitOut : int array = Array.zeroCreate 512
     let rcFit = jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB fitOut outLen
     let exactLen = outLen.[0]
-    let exactBuf : int array = Array.zeroCreate exactLen
-    let shortBuf : int array = Array.zeroCreate (exactLen - 1)
     let tinyOut : int array = Array.zeroCreate 8
-    checkCond passed failed (rcFit = FD_OK && jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB exactBuf outLen = FD_OK && outLen.[0] = exactLen) "json-pos: exact-size output buffer succeeds"
-    checkCond passed failed (jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB shortBuf outLen = FD_ERR_OUTPUT_FULL && outLen.[0] = 0) "json-neg: output buffer 1 byte short returns FD_ERR_OUTPUT_FULL with outLen=0"
+    checkCond passed failed (rcFit = FD_OK && exactLen > 0 && exactLen <= fitOut.Length) "json: serializer returned a positive length within the output buffer"
+    if exactLen > 0 && exactLen <= fitOut.Length then
+        let exactBuf : int array = Array.zeroCreate exactLen
+        let shortBuf : int array = Array.zeroCreate (exactLen - 1)
+        checkCond passed failed (rcFit = FD_OK && jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB exactBuf outLen = FD_OK && outLen.[0] = exactLen) "json-pos: exact-size output buffer succeeds"
+        checkCond passed failed (jsonBorrowedSerializeChecked bNodes bB jB.Length escPool rB shortBuf outLen = FD_ERR_OUTPUT_FULL && outLen.[0] = 0) "json-neg: output buffer 1 byte short returns FD_ERR_OUTPUT_FULL with outLen=0"
     let pPool : int array = Array.zeroCreate 1024
     let pNodes2 = jsonNodeSoaCreate 64
     let _ = jsonParseBytes bB jB.Length pNodes2 pPool meta
@@ -298,7 +303,9 @@ let runJsonHardeningTests (passed: int array) (failed: int array) : unit =
     // Build live-bounded index via default jsonObjIndexBuild before mutating KeyOff / slot to stale extent
     let rIdx = jsonObjIndexBuild rNodes rPool rMeta rRoot
     let xNeedle = fdStrToBytes "x"
-    rPool.[rMeta.[1]] <- int 'x'
+    let staleOff = rMeta.[1]
+    checkCond passed failed (staleOff >= 0 && staleOff < rPool.Length) "json: stale key fits backing storage"
+    if staleOff >= 0 && staleOff < rPool.Length then rPool.[staleOff] <- int 'x'
     let origRXKeyOff = rNodes.KeyOff.[rX]
     rNodes.KeyOff.[rX] <- rMeta.[1]
     checkCond passed failed (rIdx.Err = FD_OK && jsonObjIndexFind rIdx rNodes rPool "x" = FD_ERR_CORRUPT) "json-fault: jsonObjIndexFind rejects redirected KeyOff >= live PoolLen"
@@ -330,9 +337,11 @@ let runJsonHardeningTests (passed: int array) (failed: int array) : unit =
     let brIdx = jsonBorrowedObjIndexBuild rNodes bSmallBytes rPool rMeta brRoot
     let kxNeedle = fdStrToBytes "k\nx"
     let staleEscOff = rMeta.[1]
-    rPool.[staleEscOff] <- int 'k'
-    rPool.[staleEscOff + 1] <- 10
-    rPool.[staleEscOff + 2] <- int 'x'
+    checkCond passed failed (staleEscOff >= 0 && staleEscOff <= rPool.Length - 3) "json: stale escaped key fits backing storage"
+    if staleEscOff >= 0 && staleEscOff <= rPool.Length - 3 then
+        rPool.[staleEscOff] <- int 'k'
+        rPool.[staleEscOff + 1] <- 10
+        rPool.[staleEscOff + 2] <- int 'x'
     let origBrKeyOff = rNodes.KeyOff.[brX]
     rNodes.KeyOff.[brX] <- (bSmallDoc.Length + 1) + staleEscOff
     checkCond passed failed (brIdx.Err = FD_OK && jsonBorrowedObjIndexFind brIdx rNodes bSmallBytes bSmallDoc.Length rPool "k\nx" = FD_ERR_CORRUPT) "json-fault: jsonBorrowedObjIndexFind rejects redirected esc KeyOff >= live escLen"
@@ -754,10 +763,25 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     let rcDep = mdParseBytes (fdStrToBytes deepBq) deepBq.Length nodes attrs textPool edges meta
     checkCond passed failed (rcDep = FD_ERR_DEPTH) "md: fail-closed FD_ERR_DEPTH on excessive blockquote nesting"
 
+/// @spec-test: rule.width-inference.no-silent-overflow@0234, rule.arena.alloc-capacity-required@0223
+let runColumnLimits (passed: int array) (failed: int array) : unit =
+    let impossible = 1152921504606846975
+    let nodes = jsonNodeSoaCreate impossible
+    let meta : int array = Array.zeroCreate 8
+    let pool : int array = Array.zeroCreate 16
+    let rc = jsonParseBytes (fdStrToBytes "{}") 2 nodes pool meta
+    checkCond passed failed (nodes.Kind.Length = 0 && rc = FD_ERR_OVERFLOW) "json: unrepresentable column storage reports overflow"
+    let rows = csvRowSoaCreate impossible
+    let fields = csvFldSoaCreate 1
+    checkCond passed failed (rows.FirstFld.Length = 0 && fields.Off.Length = 1) "csv: oversized and single-row capacities"
+    let normal = jsonNodeSoaCreate 0
+    checkCond passed failed (normal.Kind.Length = 1) "json: retain minimum capacity for an empty estimate"
+
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let passed : int array = Array.zeroCreate 1
     let failed : int array = Array.zeroCreate 1
+    runColumnLimits passed failed
     runJsonTests passed failed
     runJsonHardeningTests passed failed
     runTomlTests passed failed

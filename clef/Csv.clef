@@ -24,16 +24,20 @@ type CsvFldSoA : struct(alignment = CacheLine) =
       Len: View<int> }
     invariant (Len.Length = Off.Length && View.disjoint Off Len)
 
+let literal CSV_ROW_MAX_ROWS = FD_COLUMN_WORDS / CSV_ROW_COLS - 8
+
 let csvRowSoaCreate (cap: int) : CsvRowSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > CSV_ROW_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * CSV_ROW_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
     { FirstFld = c0
       FldCnt = c1 }
 
+let literal CSV_FLD_MAX_ROWS = FD_COLUMN_WORDS / CSV_FLD_COLS - 8
+
 let csvFldSoaCreate (cap: int) : CsvFldSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > CSV_FLD_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * CSV_FLD_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -82,7 +86,7 @@ let csvParseBytes (src: int array) (srcLen: int) (delim: int) (hasHeaders: bool)
                     p <- qPos
                     if ok && p < safeLen then
                         if p + 1 < safeLen && src.[p + 1] = 34 then
-                            if tp < textPool.Length then
+                            if tp >= 0 && tp < textPool.Length then
                                 textPool.[tp] <- 34
                                 tp <- tp + 1
                             else

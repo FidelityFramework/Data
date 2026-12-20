@@ -140,8 +140,10 @@ type MdEdgeSoA : struct(alignment = CacheLine) =
       Aux: View<int> }
     invariant (Src.Length = Kind.Length && Dst.Length = Kind.Length && Aux.Length = Kind.Length && View.disjoint Kind Src && View.disjoint Kind Dst && View.disjoint Kind Aux && View.disjoint Src Dst && View.disjoint Src Aux && View.disjoint Dst Aux)
 
+let literal MD_NODE_MAX_ROWS = FD_COLUMN_WORDS / MD_NODE_COLS - 8
+
 let mdNodeSoaCreate (cap: int) : MdNodeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > MD_NODE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_NODE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -169,8 +171,10 @@ let mdNodeSoaCreate (cap: int) : MdNodeSoA =
           LastChild = t4 }
     { Core = core; Tree = tree }
 
+let literal MD_ATTR_MAX_ROWS = FD_COLUMN_WORDS / MD_ATTR_COLS - 8
+
 let mdAttrSoaCreate (cap: int) : MdAttrSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > MD_ATTR_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_ATTR_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -181,8 +185,10 @@ let mdAttrSoaCreate (cap: int) : MdAttrSoA =
       ValOff = c2
       ValLen = c3 }
 
+let literal MD_EDGE_MAX_ROWS = FD_COLUMN_WORDS / MD_EDGE_COLS - 8
+
 let mdEdgeSoaCreate (cap: int) : MdEdgeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > MD_EDGE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * MD_EDGE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n

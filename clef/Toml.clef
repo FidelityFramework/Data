@@ -52,8 +52,10 @@ type TomlKeySegSoA : struct(alignment = CacheLine) =
       Len: View<int> }
     invariant (Len.Length = Off.Length && View.disjoint Off Len)
 
+let literal TOML_NODE_MAX_ROWS = FD_COLUMN_WORDS / TOML_NODE_COLS - 8
+
 let tomlNodeSoaCreate (cap: int) : TomlNodeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > TOML_NODE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * TOML_NODE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -72,8 +74,10 @@ let tomlNodeSoaCreate (cap: int) : TomlNodeSoA =
       Flags = c6
       Aux = c7 }
 
+let literal TOML_KEYSEG_MAX_ROWS = FD_COLUMN_WORDS / TOML_KEYSEG_COLS - 8
+
 let tomlKeySegSoaCreate (cap: int) : TomlKeySegSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > TOML_KEYSEG_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * TOML_KEYSEG_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n

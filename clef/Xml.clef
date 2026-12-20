@@ -42,8 +42,10 @@ type XmlAttrSoA : struct(alignment = CacheLine) =
       ValLen: View<int> }
     invariant (NameLen.Length = NameOff.Length && ValOff.Length = NameOff.Length && ValLen.Length = NameOff.Length && View.disjoint NameOff NameLen && View.disjoint NameOff ValOff && View.disjoint NameOff ValLen && View.disjoint NameLen ValOff && View.disjoint NameLen ValLen && View.disjoint ValOff ValLen)
 
+let literal XML_NODE_MAX_ROWS = FD_COLUMN_WORDS / XML_NODE_COLS - 8
+
 let xmlNodeSoaCreate (cap: int) : XmlNodeSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > XML_NODE_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * XML_NODE_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
@@ -62,8 +64,10 @@ let xmlNodeSoaCreate (cap: int) : XmlNodeSoA =
       ChildCnt = c6
       NextSib = c7 }
 
+let literal XML_ATTR_MAX_ROWS = FD_COLUMN_WORDS / XML_ATTR_COLS - 8
+
 let xmlAttrSoaCreate (cap: int) : XmlAttrSoA =
-    let n = if cap > 0 then cap else 1
+    let n = if cap > XML_ATTR_MAX_ROWS then 0 elif cap > 0 then cap else 1
     let a = Arena.create ((n + 8) * XML_ATTR_COLS + 16)
     let c0 : View<int> = Arena.alloc a n
     let c1 : View<int> = Arena.alloc a n
