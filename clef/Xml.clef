@@ -147,14 +147,15 @@ let xmlDecodeEntitiesFast (src: int array) (s: int) (e: int) (textPool: int arra
         let mutable p = s
         let mutable nextAmp = firstAmp
         let mutable ok = true
-        while ok && p < e do
-            if nextAmp > p then
+        while ok && p >= 0 && p < e do
+            if nextAmp > p && nextAmp <= e then
                 fdEmitSlice textPool tpPos src p (nextAmp - p)
                 p <- nextAmp
-            if p < e then
+            if p >= 0 && p < e then
                 // `src.[p] = 38` (`&`)
                 let mutable semi = p + 1
                 while semi < e && src.[semi] <> 59 && semi - p < 16 do
+                    invariant (p + 1 <= semi && semi <= e)
                     semi <- semi + 1
                 if semi < e && src.[semi] = 59 then
                     let elen = semi - (p + 1)
@@ -168,11 +169,13 @@ let xmlDecodeEntitiesFast (src: int array) (s: int) (e: int) (textPool: int arra
                         if elen >= 3 && (src.[p + 2] = 120 || src.[p + 2] = 88) then
                             let mutable hi = p + 3
                             while hi < semi do
+                                invariant (p + 3 <= hi && hi <= semi)
                                 cp <- (cp <<< 4) ||| fdHexVal src.[hi]
                                 hi <- hi + 1
                         else
                             let mutable di = p + 2
                             while di < semi do
+                                invariant (p + 2 <= di && di <= semi)
                                 cp <- cp * 10 + (src.[di] - 48)
                                 di <- di + 1
                         fdEmitUtf8 textPool tpPos cp
@@ -182,7 +185,9 @@ let xmlDecodeEntitiesFast (src: int array) (s: int) (e: int) (textPool: int arra
                 else
                     fdEmitByte textPool tpPos 38
                     p <- p + 1
-                if p < e then nextAmp <- fdFindByte1 src p e 38
+                if p < e then
+                    let na = fdFindByte1 src p e 38
+                    nextAmp <- na
         meta.[2] <- tpPos.[0]
         scratch.[1] <- dstStart
         scratch.[2] <- tpPos.[0] - dstStart
@@ -275,13 +280,16 @@ let xmlParseOpenAttrs (src: int array) (srcLen: int) (scratch: int array) (attrs
 let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (nodes: XmlNodeSoA) (textPool: int array) (meta: int array) (elemId: int) (nOff: int) (nameLen: int) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let mutable p = scratch.[0]
-    if p + 1 < srcLen && src.[p + 1] = 47 then
+    if p < 0 then -1
+    elif p + 1 < srcLen && src.[p + 1] = 47 then
         p <- p + 2
         let cStart = p
-        while p < srcLen && fdIsXmlNameChar src.[p] do p <- p + 1
+        while p < srcLen && fdIsXmlNameChar src.[p] do
+            invariant (0 <= p)
+            p <- p + 1
         let cLen = p - cStart
         p <- if p < srcLen && src.[p] > 32 then p else fdSkipWs src p srcLen
-        if p >= srcLen || src.[p] <> 62 then
+        if p < 0 || p >= srcLen || src.[p] <> 62 then
             meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p; -1
         elif not (fdBytesEq textPool nOff nameLen src cStart cLen) then
             meta.[3] <- FD_ERR_TAG_MISMATCH; meta.[4] <- cStart; -1
@@ -328,7 +336,9 @@ let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (no
             2
     elif p + 1 < srcLen && src.[p + 1] = 63 then
         let mutable cp = p + 2
-        while cp + 1 < srcLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do cp <- cp + 1
+        while cp + 1 < srcLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do
+            invariant (0 <= cp && cp <= srcLen)
+            cp <- cp + 1
         if cp + 1 >= srcLen then meta.[3] <- FD_ERR_EOF; -1
         else
             scratch.[0] <- cp + 2
@@ -344,12 +354,14 @@ let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nod
         -1
     else
         let p0 = scratch.[0]
-        if p0 >= srcLen || src.[p0] <> 60 then
+        if p0 < 0 || p0 >= srcLen || src.[p0] <> 60 then
             meta.[3] <- FD_ERR_SYNTAX; meta.[4] <- p0; -1
         else
             let mutable p = p0 + 1
             let nameStart = p
-            while p < srcLen && fdIsXmlNameChar src.[p] do p <- p + 1
+            while p < srcLen && fdIsXmlNameChar src.[p] do
+                invariant (0 <= p && p <= srcLen)
+                p <- p + 1
             let nameLen = p - nameStart
             let nOff = meta.[2]
             if nameLen <= 0 then
@@ -376,7 +388,7 @@ let rec xmlParseElement (src: int array) (srcLen: int) (scratch: int array) (nod
                         else
                             let mutable ok = true
                             let mutable bodyDone = false
-                            while ok && not bodyDone && p < srcLen do
+                            while ok && not bodyDone && p >= 0 && p < srcLen do
                                 if src.[p] = 60 then
                                     scratch.[0] <- p
                                     let kind = xmlParseTagOrSpecial src srcLen scratch nodes textPool meta elemId nOff nameLen
@@ -411,15 +423,19 @@ let xmlParseBytes (src: int array) (srcLen: int) (nodes: XmlNodeSoA) (attrs: Xml
     let mutable p = 0
     // Skip prolog whitespace, `<?xml ...?>`, and leading comments
     let mutable prolog = true
-    while prolog && p < safeLen do
+    while prolog && p >= 0 && p < safeLen do
         p <- if src.[p] > 32 then p else fdSkipWs src p safeLen
-        if p + 1 < safeLen && src.[p] = 60 && src.[p + 1] = 63 then
+        if p >= 0 && p + 1 < safeLen && src.[p] = 60 && src.[p + 1] = 63 then
             let mutable cp = p + 2
-            while cp + 1 < safeLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do cp <- cp + 1
+            while cp + 1 < safeLen && not (src.[cp] = 63 && src.[cp + 1] = 62) do
+                invariant (0 <= cp && cp <= safeLen)
+                cp <- cp + 1
             p <- if cp + 1 < safeLen then cp + 2 else safeLen
-        elif p + 3 < safeLen && src.[p] = 60 && src.[p + 1] = 33 && src.[p + 2] = 45 && src.[p + 3] = 45 then
+        elif p >= 0 && p + 3 < safeLen && src.[p] = 60 && src.[p + 1] = 33 && src.[p + 2] = 45 && src.[p + 3] = 45 then
             let mutable cp = p + 4
-            while cp + 2 < safeLen && not (src.[cp] = 45 && src.[cp + 1] = 45 && src.[cp + 2] = 62) do cp <- cp + 1
+            while cp + 2 < safeLen && not (src.[cp] = 45 && src.[cp + 1] = 45 && src.[cp + 2] = 62) do
+                invariant (0 <= cp && cp <= safeLen)
+                cp <- cp + 1
             p <- if cp + 2 < safeLen then cp + 3 else safeLen
         else
             prolog <- false

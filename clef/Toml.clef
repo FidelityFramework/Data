@@ -302,7 +302,9 @@ let tomlParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
                 let pRef : int array = Array.zeroCreate 1
                 let mutable ok = true
                 let mutable doneStr = false
-                while ok && not doneStr && p < srcLen do
+                if p < 0 then p <- 0
+                if p > srcLen then p <- srcLen
+                while ok && not doneStr && p >= 0 && p < srcLen do
                     let b = src.[p]
                     if isMulti then
                         if b = q && p + 2 < srcLen && src.[p + 1] = q && src.[p + 2] = q then
@@ -315,7 +317,9 @@ let tomlParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
                         elif q = 34 && b = 92 then
                             pRef.[0] <- p + 1
                             ok <- tomlDecodeEscape src srcLen pRef textPool tpPos meta true
-                            p <- pRef.[0]
+                            let np = pRef.[0]
+                            if np >= 0 && np <= srcLen then p <- np
+                            else p <- srcLen; ok <- false
                         else
                             fdEmitByte textPool tpPos b
                             p <- p + 1
@@ -328,7 +332,9 @@ let tomlParseString (src: int array) (srcLen: int) (posRef: int array) (textPool
                         elif q = 34 && b = 92 then
                             pRef.[0] <- p + 1
                             ok <- tomlDecodeEscape src srcLen pRef textPool tpPos meta false
-                            p <- pRef.[0]
+                            let np = pRef.[0]
+                            if np >= 0 && np <= srcLen then p <- np
+                            else p <- srcLen; ok <- false
                         else
                             fdEmitByte textPool tpPos b
                             p <- p + 1
@@ -396,11 +402,12 @@ let tomlParseDottedKey (src: int array) (srcLen: int) (posRef: int array) (sp: i
 /// Parse TOML scalar (boolean, int dec/hex/oct/bin, float, datetime/date/time) into a node.
 let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) : int =
     require (posRef.Length >= 1 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
-    let p0 = if posRef.[0] < 0 then 0 elif posRef.[0] > srcLen then srcLen else posRef.[0]
+    let pRaw = posRef.[0]
+    let p0 = if pRaw < 0 then 0 elif pRaw > srcLen then srcLen else pRaw
     let mutable p = p0
     let mutable cont = true
     while cont && p < srcLen do
-        invariant (0 <= p && p <= srcLen)
+        invariant (0 <= p0 && p0 <= p && p <= srcLen)
         let b = src.[p]
         if b = 10 || b = 13 || b = 35 || b = 44 || b = 93 || b = 125 then
             cont <- false
@@ -409,10 +416,11 @@ let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: T
     // Trim trailing inline whitespace
     let mutable pe = p
     while pe > p0 && fdIsInlineWs src.[pe - 1] do
+        invariant (0 <= p0 && p0 <= pe && pe <= srcLen)
         pe <- pe - 1
     let slen = pe - p0
     posRef.[0] <- pe
-    if slen <= 0 then
+    if slen <= 0 || p0 < 0 || pe > srcLen || p0 + slen > srcLen then
         meta.[2] <- FD_ERR_SYNTAX
         meta.[3] <- p0
         -1
@@ -441,6 +449,7 @@ let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: T
                 let mutable hasTz = false
                 let mutable ti = 10
                 while ti < slen do
+                    invariant (10 <= ti)
                     let tb = src.[p0 + ti]
                     if tb = 90 || tb = 122 || tb = 43 || tb = 45 then hasTz <- true
                     ti <- ti + 1
@@ -457,6 +466,7 @@ let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: T
             if not isBasePrefix then
                 let mutable fi = 0
                 while fi < slen do
+                    invariant (0 <= fi && fi <= slen)
                     let fb = src.[p0 + fi]
                     if fb = 46 || fb = 101 || fb = 69 then hasDotOrExp <- true
                     fi <- fi + 1
@@ -468,13 +478,14 @@ let tomlParseScalar (src: int array) (srcLen: int) (posRef: int array) (nodes: T
                     Array.blit src p0 textPool dst slen
                     meta.[1] <- dst + slen
                     tomlAllocNode nodes meta TOML_FLOAT dst slen 0
-            elif isBasePrefix then
+            elif isBasePrefix && slen > 2 then
                 let baseRadix = if src.[p0 + 1] = 120 then 16 elif src.[p0 + 1] = 111 then 8 else 2
                 let mutable acc = 0
                 let mutable ok = true
                 let mutable bi = 2
                 let mutable prevUs = true
                 while bi < slen && ok do
+                    invariant (2 <= bi)
                     let cb = src.[p0 + bi]
                     if cb = 95 then
                         if prevUs || bi + 1 >= slen then ok <- false
@@ -605,8 +616,9 @@ let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: i
                 let mutable ok = true
                 let mutable cont = true
                 while ok && cont do
-                    if posRef.[0] < srcLen && src.[posRef.[0]] = 93 then
-                        posRef.[0] <- posRef.[0] + 1
+                    let pv = posRef.[0]
+                    if pv >= 0 && pv < srcLen && src.[pv] = 93 then
+                        posRef.[0] <- pv + 1
                         cont <- false
                     else
                         let elemId = tomlParseValue src srcLen posRef sp nodes textPool meta (depth + 1)
@@ -662,7 +674,7 @@ let rec tomlParseValue (src: int array) (srcLen: int) (posRef: int array) (sp: i
 let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int array) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (rootId: int) (segs: TomlKeySegSoA) (hdrOut: int array) : bool =
     require (posRef.Length >= 1 && sp.Length >= 2 && meta.Length >= 8 && segs.Off.Length >= 16 && hdrOut.Length >= 2 && srcLen >= 0 && srcLen <= src.Length)
     let p0 = posRef.[0]
-    let isAot = p0 + 1 < srcLen && src.[p0 + 1] = 91
+    let isAot = p0 >= 0 && p0 + 1 < srcLen && src.[p0 + 1] = 91
     posRef.[0] <- if isAot then p0 + 2 else p0 + 1
     let sc = tomlParseDottedKey src srcLen posRef sp textPool meta segs 16
     if sc <= 0 then
@@ -824,14 +836,17 @@ let tomlParseFidprojBytes (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (t
 
 let tomlTryGetPath (nodes: TomlNodeSoA) (textPool: int array) (rootId: int) (path: string) : int =
     let pBytes = fdStrToBytes path
-    let n = path.Length
+    let n = if path.Length <= pBytes.Length then path.Length else pBytes.Length
     let mutable cur = rootId
     let mutable i = 0
-    while i < n && cur >= 0 do
-        let s = i
-        while i < n && pBytes.[i] <> 46 do i <- i + 1
-        cur <- tomlTableFindEntry nodes textPool cur pBytes s (i - s)
-        if i < n && pBytes.[i] = 46 then i <- i + 1
+    if n > 0 && n <= pBytes.Length then
+        while i >= 0 && i < n && cur >= 0 do
+            let s = i
+            while i < n && pBytes.[i] <> 46 do
+                invariant (0 <= i && i <= n)
+                i <- i + 1
+            cur <- tomlTableFindEntry nodes textPool cur pBytes s (i - s)
+            if i < n && pBytes.[i] = 46 then i <- i + 1
     cur
 
 let tomlKind (nodes: TomlNodeSoA) (id: int) : int =
@@ -879,25 +894,30 @@ let tomlAsBool (nodes: TomlNodeSoA) (id: int) : int =
 
 let tomlEmitKey (out: int array) (pos: int array) (textPool: int array) (kOff: int) (kLen: int) : unit =
     require (pos.Length >= 1)
-    let mutable isBare = kLen > 0 && kOff >= 0 && kOff + kLen <= textPool.Length
-    let mutable i = 0
-    while i < kLen && isBare do
-        if not (fdIsBareKeyChar textPool.[kOff + i]) then isBare <- false
-        i <- i + 1
+    let mutable isBare = false
+    if kLen > 0 && kOff >= 0 && kOff + kLen <= textPool.Length then
+        isBare <- true
+        let mutable i = 0
+        while i < kLen && isBare do
+            invariant (0 <= i && i <= kLen)
+            if not (fdIsBareKeyChar textPool.[kOff + i]) then isBare <- false
+            i <- i + 1
     if isBare then
         fdEmitSlice out pos textPool kOff kLen
     else
         fdEmitByte out pos 34
-        let mutable j = 0
-        while j < kLen && kOff + j < textPool.Length do
-            let b = textPool.[kOff + j]
-            if b = 34 then fdEmitStr out pos "\\\""
-            elif b = 92 then fdEmitStr out pos "\\\\"
-            elif b = 10 then fdEmitStr out pos "\\n"
-            elif b = 13 then fdEmitStr out pos "\\r"
-            elif b = 9 then fdEmitStr out pos "\\t"
-            else fdEmitByte out pos b
-            j <- j + 1
+        if kOff >= 0 && kLen > 0 then
+            let mutable j = 0
+            while j < kLen && kOff + j < textPool.Length do
+                invariant (0 <= j && j <= kLen)
+                let b = textPool.[kOff + j]
+                if b = 34 then fdEmitStr out pos "\\\""
+                elif b = 92 then fdEmitStr out pos "\\\\"
+                elif b = 10 then fdEmitStr out pos "\\n"
+                elif b = 13 then fdEmitStr out pos "\\r"
+                elif b = 9 then fdEmitStr out pos "\\t"
+                else fdEmitByte out pos b
+                j <- j + 1
         fdEmitByte out pos 34
 
 let rec tomlEmitValue (nodes: TomlNodeSoA) (textPool: int array) (id: int) (out: int array) (pos: int array) (depth: int) : unit =

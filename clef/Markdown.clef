@@ -375,7 +375,7 @@ let mdComputeSlug (src: int array) (off: int) (len: int) (textPool: int array) (
                         tp <- tp + 1
                     prevDash <- true
             i <- i + 1
-        while tp > dstStart && tp - 1 < tpCap && textPool.[tp - 1] = 45 do
+        while tp > dstStart && tp > 0 && tp - 1 < tpCap && textPool.[tp - 1] = 45 do
             tp <- tp - 1
     meta.[2] <- tp
     outSpan.[outOff] <- dstStart
@@ -442,20 +442,24 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: Md
                 if b = 34 || b = 39 then inQ <- b; scan <- scan + 1
                 elif b = 125 then closeP <- scan
                 else scan <- scan + 1
-        if closeP < 0 then s
+        if closeP < 0 || closeP >= e then s
         else
             let firstAttr = meta.[1]
             let mutable added = 0
             let mutable p = s + 1
-            while p < closeP do
-                while p < closeP && fdIsInlineWs src.[p] do p <- p + 1
+            while p >= 0 && p < closeP do
+                while p < closeP && fdIsInlineWs src.[p] do
+                    invariant (0 <= p && p <= closeP)
+                    p <- p + 1
                 if p < closeP then
                     let b = src.[p]
                     if b = 35 then
                         // `#id`
                         p <- p + 1
                         let vs = p
-                        while p < closeP && not (fdIsInlineWs src.[p]) && src.[p] <> 125 do p <- p + 1
+                        while p < closeP && not (fdIsInlineWs src.[p]) && src.[p] <> 125 do
+                            invariant (0 <= p)
+                            p <- p + 1
                         let vl = p - vs
                         if vl > 0 then
                             let ko = mdPoolStr "id" textPool meta
@@ -465,7 +469,9 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: Md
                         // `.class`
                         p <- p + 1
                         let vs = p
-                        while p < closeP && not (fdIsInlineWs src.[p]) && src.[p] <> 125 do p <- p + 1
+                        while p < closeP && not (fdIsInlineWs src.[p]) && src.[p] <> 125 do
+                            invariant (0 <= p)
+                            p <- p + 1
                         let vl = p - vs
                         if vl > 0 then
                             let ko = mdPoolStr "class" textPool meta
@@ -473,12 +479,18 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: Md
                             if mdAllocAttr attrs meta ko 5 vo vl >= 0 then added <- added + 1
                     else
                         let ks = p
-                        while p < closeP && src.[p] <> 61 && not (fdIsInlineWs src.[p]) do p <- p + 1
+                        while p < closeP && src.[p] <> 61 && not (fdIsInlineWs src.[p]) do
+                            invariant (0 <= p)
+                            p <- p + 1
                         let kl = p - ks
-                        while p < closeP && fdIsInlineWs src.[p] do p <- p + 1
+                        while p < closeP && fdIsInlineWs src.[p] do
+                            invariant (0 <= p)
+                            p <- p + 1
                         if kl > 0 && p < closeP && src.[p] = 61 then
                             p <- p + 1
-                            while p < closeP && fdIsInlineWs src.[p] do p <- p + 1
+                            while p < closeP && fdIsInlineWs src.[p] do
+                                invariant (0 <= p)
+                                p <- p + 1
                             let mutable vo = meta.[2]
                             let mutable vl = 0
                             if p < closeP && (src.[p] = 34 || src.[p] = 39) then
@@ -486,7 +498,7 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: Md
                                 p <- p + 1
                                 let mutable tp = meta.[2]
                                 vo <- tp
-                                while p < closeP && src.[p] <> q do
+                                while p >= 0 && p < closeP && src.[p] <> q do
                                     if src.[p] = 92 && p + 1 < closeP then
                                         if tp >= 0 && tp < textPool.Length then
                                             textPool.[tp] <- src.[p + 1]
@@ -497,12 +509,14 @@ let mdParseAttrBlock (src: int array) (s: int) (e: int) (nodeId: int) (nodes: Md
                                             textPool.[tp] <- src.[p]
                                             tp <- tp + 1
                                         p <- p + 1
-                                if p < closeP && src.[p] = q then p <- p + 1
+                                if p >= 0 && p < closeP && src.[p] = q then p <- p + 1
                                 vl <- tp - vo
                                 meta.[2] <- tp
                             else
                                 let vs = p
-                                while p < closeP && not (fdIsInlineWs src.[p]) do p <- p + 1
+                                while p < closeP && not (fdIsInlineWs src.[p]) do
+                                    invariant (0 <= p)
+                                    p <- p + 1
                                 vl <- p - vs
                                 vo <- mdPoolCopy src vs vl textPool meta
                             let ko = mdPoolCopy src ks kl textPool meta
@@ -582,17 +596,21 @@ let mdFindCloseBracket (src: int array) (openPos: int) (e: int) : int =
     let mutable p = openPos + 1
     let mutable depth = 1
     let mutable found = -1
-    while p < e && found < 0 do
+    while p >= 0 && p < e && found < 0 do
         let b = src.[p]
         if b = 92 && p + 1 < e then p <- p + 2
         elif b = 96 then
             let mutable ticks = 0
-            while p < e && src.[p] = 96 do ticks <- ticks + 1; p <- p + 1
+            while p < e && src.[p] = 96 do
+                invariant (0 <= p && p <= e)
+                ticks <- ticks + 1; p <- p + 1
             let mutable closed = false
-            while p < e && not closed do
+            while p >= 0 && p < e && not closed do
                 if src.[p] = 96 then
                     let mutable t2 = 0
-                    while p < e && src.[p] = 96 do t2 <- t2 + 1; p <- p + 1
+                    while p < e && src.[p] = 96 do
+                        invariant (0 <= p && p <= e)
+                        t2 <- t2 + 1; p <- p + 1
                     if t2 = ticks then closed <- true
                 else p <- p + 1
         elif b = 91 then depth <- depth + 1; p <- p + 1
@@ -673,32 +691,39 @@ let mdFindDelimClose (src: int array) (startP: int) (e: int) (ch: int) (runLen: 
     ensure fun r -> -1 <= r && r <= e
     let mutable p = startP
     let mutable found = -1
-    while p < e && found < 0 do
-        let b = src.[p]
-        if b = 92 && p + 1 < e then p <- p + 2
-        elif b = 96 then
-            let mutable ticks = 0
-            while p < e && src.[p] = 96 do ticks <- ticks + 1; p <- p + 1
-            let mutable closed = false
-            while p < e && not closed do
-                if src.[p] = 96 then
-                    let mutable t2 = 0
-                    while p < e && src.[p] = 96 do t2 <- t2 + 1; p <- p + 1
-                    if t2 = ticks then closed <- true
-                else p <- p + 1
-        elif b = ch then
-            let rs = p
-            let mutable cnt = 0
-            while p < e && src.[p] = ch do cnt <- cnt + 1; p <- p + 1
-            let prevWs = rs > startP && fdIsWs src.[rs - 1]
-            let intrawordUnderscore = ch = 95 && p < e && mdIsAlphaNum src.[p]
-            let cntMatches =
-                if runLen = 1 then (cnt = 1 || cnt >= 3)
-                else cnt >= runLen
-            let cand = rs + cnt - runLen
-            if cntMatches && rs > startP && not prevWs && not intrawordUnderscore && cand >= 0 && cand <= e then
-                found <- cand
-        else p <- p + 1
+    if startP >= 0 then
+        while p >= 0 && p < e && found < 0 do
+            let b = src.[p]
+            if b = 92 && p + 1 < e then p <- p + 2
+            elif b = 96 then
+                let mutable ticks = 0
+                while p < e && src.[p] = 96 do
+                    invariant (0 <= p && p <= e)
+                    ticks <- ticks + 1; p <- p + 1
+                let mutable closed = false
+                while p >= 0 && p < e && not closed do
+                    if src.[p] = 96 then
+                        let mutable t2 = 0
+                        while p < e && src.[p] = 96 do
+                            invariant (0 <= p && p <= e)
+                            t2 <- t2 + 1; p <- p + 1
+                        if t2 = ticks then closed <- true
+                    else p <- p + 1
+            elif b = ch then
+                let rs = p
+                let mutable cnt = 0
+                while p < e && src.[p] = ch do
+                    invariant (0 <= p && p <= e)
+                    cnt <- cnt + 1; p <- p + 1
+                let prevWs = rs > startP && rs > 0 && rs <= e && fdIsWs src.[rs - 1]
+                let intrawordUnderscore = ch = 95 && p < e && mdIsAlphaNum src.[p]
+                let cntMatches =
+                    if runLen = 1 then (cnt = 1 || cnt >= 3)
+                    else cnt >= runLen
+                let cand = rs + cnt - runLen
+                if cntMatches && rs > startP && not prevWs && not intrawordUnderscore && cand >= 0 && cand <= e then
+                    found <- cand
+            else p <- p + 1
     if found >= 0 && found <= e then found else -1
 
 /// Parse GFM + extended inline content inside `src.[s .. e)` and append children directly to `parentId`.
@@ -706,16 +731,17 @@ let mdFindDelimClose (src: int array) (startP: int) (e: int) (ch: int) (runLen: 
 let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
     require (meta.Length >= 8 && scratch.Length >= 80 && e >= 0 && e <= src.Length && depth >= 0 && depth <= MD_MAX_DEPTH)
     decreases (MD_MAX_DEPTH - depth)
-    if s >= e || parentId < 0 || depth >= MD_MAX_DEPTH then ()
+    if s < 0 || s >= e || parentId < 0 || depth >= MD_MAX_DEPTH then ()
     else
         let tpCap = textPool.Length
         let mutable tp = meta.[2]
         let mutable runStart = tp
         let mutable p = s
-        while p < e do
+        while p >= 0 && p < e do
             // Fast path: scan plain-text runs with branchless bitmask and bulk-copy via Array.blit
             let fastStart = p
             while p < e && not (mdIsInlineSpecial src.[p]) do
+                invariant (0 <= p && p <= e)
                 p <- p + 1
             if p > fastStart then
                 let n = p - fastStart
@@ -745,7 +771,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                     // Check 2+ trailing spaces -> GFM hard line break, else soft break
                     let mutable trailSpaces = 0
                     let mutable back = tp - 1
-                    while back >= runStart && back < tpCap && textPool.[back] = 32 do
+                    while back >= runStart && back >= 0 && back < tpCap && textPool.[back] = 32 do
                         trailSpaces <- trailSpaces + 1
                         back <- back - 1
                     tp <- tp - trailSpaces
@@ -772,15 +798,19 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                     // Code span (GFM §6.1): exact matching backtick count
                     let mutable ticks = 0
                     let mutable q = p
-                    while q < e && src.[q] = 96 do ticks <- ticks + 1; q <- q + 1
+                    while q < e && src.[q] = 96 do
+                        invariant (0 <= q && q <= e)
+                        ticks <- ticks + 1; q <- q + 1
                     let codeStart = q
                     let mutable codeEnd = -1
                     let mutable scan = q
-                    while scan < e && codeEnd < 0 do
+                    while scan >= 0 && scan < e && codeEnd < 0 do
                         if src.[scan] = 96 then
                             let cs = scan
                             let mutable t2 = 0
-                            while scan < e && src.[scan] = 96 do t2 <- t2 + 1; scan <- scan + 1
+                            while scan < e && src.[scan] = 96 do
+                                invariant (0 <= scan && scan <= e)
+                                t2 <- t2 + 1; scan <- scan + 1
                             if t2 = ticks then codeEnd <- cs
                         else scan <- scan + 1
                     if codeEnd >= 0 && codeEnd <= e then
@@ -789,7 +819,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                         let dst = meta.[2]
                         let mutable cp = dst
                         let mutable ci = codeStart
-                        while ci < codeEnd do
+                        while ci >= 0 && ci < codeEnd do
                             let cb = src.[ci]
                             if cb = 10 || cb = 13 then
                                 if cp >= 0 && cp < tpCap then textPool.[cp] <- 32; cp <- cp + 1
@@ -824,7 +854,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                     // Inline math `$expr$`
                     let mutable closeD = -1
                     let mutable scan = p + 1
-                    while scan < e && closeD < 0 do
+                    while scan >= 1 && scan < e && closeD < 0 do
                         if src.[scan] = 92 && scan + 1 < e then scan <- scan + 2
                         elif src.[scan] = 36 && not (fdIsWs src.[scan - 1]) then closeD <- scan
                         else scan <- scan + 1
@@ -840,11 +870,13 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                     else
                         if tp >= 0 && tp < tpCap then textPool.[tp] <- 36; tp <- tp + 1
                         p <- p + 1
-                elif b = 58 && (p = s || not (mdIsAlphaNum src.[p - 1])) && p + 1 < e && ((src.[p + 1] >= 65 && src.[p + 1] <= 90) || (src.[p + 1] >= 97 && src.[p + 1] <= 122)) then
+                elif b = 58 && (p = s || (p > 0 && not (mdIsAlphaNum src.[p - 1]))) && p + 1 < e && ((src.[p + 1] >= 65 && src.[p + 1] <= 90) || (src.[p + 1] >= 97 && src.[p + 1] <= 122)) then
                     // Inline text directive `:name[label]{#id .cls k="v"}`
                     let ns = p + 1
                     let mutable np = ns
-                    while np < e && mdIsIdentChar src.[np] do np <- np + 1
+                    while np < e && mdIsIdentChar src.[np] do
+                        invariant (0 <= np && np <= e)
+                        np <- np + 1
                     let nLen = np - ns
                     let hasBracket = np < e && src.[np] = 91
                     let hasBrace = np < e && src.[np] = 123
@@ -865,7 +897,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                             let nOff = mdPoolCopy src ns nLen textPool meta
                             let dn = mdAllocNode nodes meta MD_DIRECTIVE_INLINE 0 0 nOff nLen
                             if dn >= 0 then
-                                if afterP < e && src.[afterP] = 123 then
+                                if afterP >= 0 && afterP < e && src.[afterP] = 123 then
                                     afterP <- mdParseAttrBlock src afterP e dn nodes attrs textPool meta
                                 if lblS >= 0 && lblE > lblS && lblE <= e then
                                     mdParseInlines src lblS lblE dn nodes attrs textPool meta scratch (depth + 1)
@@ -956,7 +988,9 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                 elif b = 60 then
                     // Angle autolink `<https://...>` / `<a@b.c>` OR inline HTML `<tag...>`
                     let mutable gt = p + 1
-                    while gt < e && src.[gt] <> 62 && src.[gt] <> 10 && src.[gt] <> 60 do gt <- gt + 1
+                    while gt < e && src.[gt] <> 62 && src.[gt] <> 10 && src.[gt] <> 60 do
+                        invariant (0 <= gt && gt <= e)
+                        gt <- gt + 1
                     if gt < e && src.[gt] = 62 && gt > p + 1 then
                         let innerS = p + 1
                         let innerLen = gt - innerS
@@ -965,6 +999,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                         let mutable hasWs = false
                         let mutable k = innerS
                         while k < gt do
+                            invariant (0 <= k && k <= gt)
                             if src.[k] = 64 then hasAt <- true
                             if fdIsWs src.[k] then hasWs <- true
                             k <- k + 1
@@ -993,11 +1028,14 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                         p <- p + 1
                 elif (b = 104 && p + 7 < e && src.[p + 1] = 116 && (fdStartsWithStr src p e "https://" || fdStartsWithStr src p e "http://")) || (b = 119 && p + 4 < e && src.[p + 1] = 119 && fdStartsWithStr src p e "www.") then
                     // GFM §6.9 Extended bare URL autolink with trailing punctuation trimming
-                    let prevOk = p = s || fdIsWs src.[p - 1] || src.[p - 1] = 40 || src.[p - 1] = 42 || src.[p - 1] = 95 || src.[p - 1] = 126
+                    let prevOk = p = s || (p > 0 && (fdIsWs src.[p - 1] || src.[p - 1] = 40 || src.[p - 1] = 42 || src.[p - 1] = 95 || src.[p - 1] = 126))
                     if prevOk then
                         let mutable ue = p
-                        while ue < e && not (fdIsWs src.[ue]) && src.[ue] <> 60 do ue <- ue + 1
+                        while ue < e && not (fdIsWs src.[ue]) && src.[ue] <> 60 do
+                            invariant (p <= ue && ue <= e)
+                            ue <- ue + 1
                         while ue > p && (src.[ue - 1] = 46 || src.[ue - 1] = 44 || src.[ue - 1] = 59 || src.[ue - 1] = 33 || src.[ue - 1] = 63 || src.[ue - 1] = 58 || src.[ue - 1] = 41) do
+                            invariant (p <= ue && ue <= e)
                             ue <- ue - 1
                         let uLen = ue - p
                         if uLen >= 8 then
@@ -1016,10 +1054,12 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                         p <- p + 1
                 elif b = 42 || b = 95 || b = 126 then
                     // Emphasis (*, _), Strong (**, __), Strikethrough (~~)
-                    let intrawordOpen = b = 95 && p > s && mdIsAlphaNum src.[p - 1]
+                    let intrawordOpen = b = 95 && p > s && p > 0 && mdIsAlphaNum src.[p - 1]
                     let mutable runLen = 0
                     let mutable rp = p
-                    while rp < e && src.[rp] = b do runLen <- runLen + 1; rp <- rp + 1
+                    while rp < e && src.[rp] = b do
+                        invariant (0 <= rp && rp <= e)
+                        runLen <- runLen + 1; rp <- rp + 1
                     let nextWs = rp >= e || fdIsWs src.[rp]
                     if not intrawordOpen && not nextWs && ((b = 126 && runLen <= 2) || (b <> 126 && runLen >= 1)) then
                         let wantLen = if runLen >= 2 then 2 else 1
@@ -1053,16 +1093,19 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
 // =========================================================================
 
 let mdCountLeadingSpaces (src: int array) (p: int) (eol: int) : int * int =
-    let mutable i = p
-    let mutable cols = 0
-    while i < eol && (src.[i] = 32 || src.[i] = 9) do
-        if src.[i] = 9 then cols <- cols + 4 else cols <- cols + 1
-        i <- i + 1
-    (cols, i)
+    if p < 0 || eol < 0 || eol > src.Length || p >= eol then (0, p)
+    else
+        let mutable i = p
+        let mutable cols = 0
+        while i < eol && (src.[i] = 32 || src.[i] = 9) do
+            invariant (0 <= i && i <= eol)
+            if src.[i] = 9 then cols <- cols + 4 else cols <- cols + 1
+            i <- i + 1
+        (cols, i)
 
 /// True iff `[p..eol)` is a thematic break (`---`, `***`, `___` with 3+ matching chars & spaces only).
 let mdIsThematicBreak (src: int array) (p: int) (eol: int) : bool =
-    if p >= eol then false
+    if p < 0 || eol < 0 || eol > src.Length || p >= eol then false
     else
         let ch = src.[p]
         if ch <> 45 && ch <> 42 && ch <> 95 then false
@@ -1071,6 +1114,7 @@ let mdIsThematicBreak (src: int array) (p: int) (eol: int) : bool =
             let mutable cnt = 0
             let mutable ok = true
             while i < eol && ok do
+                invariant (0 <= i && i <= eol)
                 if src.[i] = ch then cnt <- cnt + 1
                 elif src.[i] <> 32 && src.[i] <> 9 then ok <- false
                 i <- i + 1
@@ -1078,38 +1122,48 @@ let mdIsThematicBreak (src: int array) (p: int) (eol: int) : bool =
 
 /// Check Setext heading underline (`===` -> 1, `---` -> 2, else 0).
 let mdSetextLevel (src: int array) (p: int) (eol: int) : int =
-    if p >= eol then 0
+    if p < 0 || eol < 0 || eol > src.Length || p >= eol then 0
     else
         let ch = src.[p]
         if ch <> 61 && ch <> 45 then 0
         else
             let mutable i = p
             let mutable cnt = 0
-            while i < eol && src.[i] = ch do cnt <- cnt + 1; i <- i + 1
-            while i < eol && fdIsInlineWs src.[i] do i <- i + 1
+            while i < eol && src.[i] = ch do
+                invariant (0 <= i && i <= eol)
+                cnt <- cnt + 1; i <- i + 1
+            while i < eol && fdIsInlineWs src.[i] do
+                invariant (0 <= i && i <= eol)
+                i <- i + 1
             if i = eol && cnt >= 1 then (if ch = 61 then 1 else 2) else 0
 
 /// Check GitHub Alert header `[!NOTE]`..`[!CAUTION]` on first line of a blockquote.
 let mdDetectAlertKind (src: int array) (s: int) (e: int) : int =
-    let mutable a = s
-    let mutable b = e
-    while a < b && fdIsInlineWs src.[a] do a <- a + 1
-    while b > a && fdIsInlineWs src.[b - 1] do b <- b - 1
-    let len = b - a
-    if fdBytesEqStr src a len "[!NOTE]" then MD_ALERT_NOTE
-    elif fdBytesEqStr src a len "[!TIP]" then MD_ALERT_TIP
-    elif fdBytesEqStr src a len "[!IMPORTANT]" then MD_ALERT_IMPORTANT
-    elif fdBytesEqStr src a len "[!WARNING]" then MD_ALERT_WARNING
-    elif fdBytesEqStr src a len "[!CAUTION]" then MD_ALERT_CAUTION
-    else MD_ALERT_NONE
+    if s < 0 || e < s || e > src.Length then MD_ALERT_NONE
+    else
+        let mutable a = s
+        let mutable b = e
+        while a < b && fdIsInlineWs src.[a] do
+            invariant (0 <= a && a <= b)
+            a <- a + 1
+        while b > a && fdIsInlineWs src.[b - 1] do
+            invariant (a <= b && b <= e)
+            b <- b - 1
+        let len = b - a
+        if fdBytesEqStr src a len "[!NOTE]" then MD_ALERT_NOTE
+        elif fdBytesEqStr src a len "[!TIP]" then MD_ALERT_TIP
+        elif fdBytesEqStr src a len "[!IMPORTANT]" then MD_ALERT_IMPORTANT
+        elif fdBytesEqStr src a len "[!WARNING]" then MD_ALERT_WARNING
+        elif fdBytesEqStr src a len "[!CAUTION]" then MD_ALERT_CAUTION
+        else MD_ALERT_NONE
 
 /// Check if line at `p` starts a list item. Writes `[isOrdered, startNum, contentStart, markerChar]` into `outInfo.[outOff..outOff+3]`.
 let mdTryParseListMarker (src: int array) (p: int) (eol: int) (outInfo: int array) (outOff: int) : bool =
     require (outOff >= 0 && outOff + 3 < outInfo.Length && eol >= 0 && eol <= src.Length)
-    if p >= eol then false
+    if p < 0 || p >= eol then false
     else
         let b = src.[p]
-        if (b = 45 || b = 42 || b = 43) && (p + 1 = eol || fdIsInlineWs src.[p + 1]) then
+        if (b = 45 || b = 42 || b = 43) && (p + 1 >= eol || fdIsInlineWs src.[p + 1]) then
             outInfo.[outOff] <- 0
             outInfo.[outOff + 1] <- 1
             outInfo.[outOff + 2] <- if p + 1 < eol then p + 2 else eol
@@ -1120,10 +1174,11 @@ let mdTryParseListMarker (src: int array) (p: int) (eol: int) (outInfo: int arra
             let mutable num = 0
             let mutable digs = 0
             while q < eol && fdIsDigit src.[q] && digs < 9 do
+                invariant (0 <= q && q <= eol)
                 num <- num * 10 + (src.[q] - 48)
                 digs <- digs + 1
                 q <- q + 1
-            if digs > 0 && q < eol && (src.[q] = 46 || src.[q] = 41) && (q + 1 = eol || fdIsInlineWs src.[q + 1]) then
+            if digs > 0 && q < eol && (src.[q] = 46 || src.[q] = 41) && (q + 1 >= eol || fdIsInlineWs src.[q + 1]) then
                 outInfo.[outOff] <- 1
                 outInfo.[outOff + 1] <- num
                 outInfo.[outOff + 2] <- if q + 1 < eol then q + 2 else eol
@@ -1135,111 +1190,142 @@ let mdTryParseListMarker (src: int array) (p: int) (eol: int) (outInfo: int arra
 /// Fast allocation-free predicate: true iff line at `p` starts a list marker.
 let mdIsListMarkerLine (src: int array) (p: int) (eol: int) : bool =
     require (eol >= 0 && eol <= src.Length)
-    if p >= eol then false
+    if p < 0 || p >= eol then false
     else
         let b = src.[p]
-        if (b = 45 || b = 42 || b = 43) && (p + 1 = eol || fdIsInlineWs src.[p + 1]) then true
+        if (b = 45 || b = 42 || b = 43) && (p + 1 >= eol || fdIsInlineWs src.[p + 1]) then true
         elif fdIsDigit b then
             let mutable q = p
             let mutable digs = 0
             while q < eol && fdIsDigit src.[q] && digs < 9 do
+                invariant (0 <= q && q <= eol)
                 digs <- digs + 1
                 q <- q + 1
-            digs > 0 && q < eol && (src.[q] = 46 || src.[q] = 41) && (q + 1 = eol || fdIsInlineWs src.[q + 1])
+            digs > 0 && q < eol && (src.[q] = 46 || src.[q] = 41) && (q + 1 >= eol || fdIsInlineWs src.[q + 1])
         else false
 
 /// Parse GFM table delimiter row (`| :--- | :---: | ---: |`). Writes alignments into `scratch.[16..16+colCnt-1]` and returns `colCnt` (0 if invalid).
 let mdParseTableDelimRow (src: int array) (s0: int) (e0: int) (scratch: int array) : int =
     require (scratch.Length >= 80)
-    let mutable s = s0
-    let mutable e = e0
-    while s < e && fdIsInlineWs src.[s] do s <- s + 1
-    while e > s && fdIsInlineWs src.[e - 1] do e <- e - 1
-    if s >= e then 0
+    if s0 < 0 || e0 < s0 || e0 > src.Length then 0
     else
-        let mutable hasPipe = false
-        let mutable k = s
-        while k < e do
-            if src.[k] = 124 then hasPipe <- true
-            k <- k + 1
-        if not hasPipe then 0
+        let mutable s = s0
+        let mutable e = e0
+        while s < e && fdIsInlineWs src.[s] do
+            invariant (0 <= s && s <= e)
+            s <- s + 1
+        while e > s && fdIsInlineWs src.[e - 1] do
+            invariant (s <= e && e <= e0)
+            e <- e - 1
+        if s >= e then 0
         else
-            if src.[s] = 124 then s <- s + 1
-            if e > s && src.[e - 1] = 124 then e <- e - 1
-            let mutable p = s
-            let mutable cols = 0
-            let mutable ok = true
-            while ok && p <= e do
-                let mutable cellE = p
-                while cellE < e && src.[cellE] <> 124 do cellE <- cellE + 1
-                let mutable cs = p
-                let mutable ce = cellE
-                while cs < ce && fdIsInlineWs src.[cs] do cs <- cs + 1
-                while ce > cs && fdIsInlineWs src.[ce - 1] do ce <- ce - 1
-                if cs >= ce then ok <- false
+            let mutable hasPipe = false
+            let mutable k = s
+            while k < e do
+                invariant (0 <= k && k <= e)
+                if src.[k] = 124 then hasPipe <- true
+                k <- k + 1
+            if not hasPipe then 0
+            else
+                if src.[s] = 124 then s <- s + 1
+                if e > s && src.[e - 1] = 124 then e <- e - 1
+                if s < 0 || e < s || e > e0 then 0
                 else
-                    let leftColon = src.[cs] = 58
-                    let rightColon = src.[ce - 1] = 58
-                    let ds = if leftColon then cs + 1 else cs
-                    let de = if rightColon then ce - 1 else ce
-                    if ds >= de then ok <- false
-                    else
-                        let mutable di = ds
-                        while di < de && ok do
-                            if src.[di] <> 45 then ok <- false
-                            di <- di + 1
-                        if ok && cols < 64 then
-                            scratch.[16 + cols] <-
-                                if leftColon && rightColon then MD_ALIGN_CENTER
-                                elif leftColon then MD_ALIGN_LEFT
-                                elif rightColon then MD_ALIGN_RIGHT
-                                else MD_ALIGN_NONE
-                            cols <- cols + 1
-                if cellE < e then p <- cellE + 1 else p <- e + 1
-            if ok && cols > 0 then cols else 0
+                    let mutable p = s
+                    let mutable cols = 0
+                    let mutable ok = true
+                    while ok && p >= 0 && p <= e do
+                        let mutable cellE = p
+                        while cellE < e && src.[cellE] <> 124 do
+                            invariant (p <= cellE && cellE <= e)
+                            cellE <- cellE + 1
+                        let mutable cs = p
+                        let mutable ce = cellE
+                        while cs < ce && fdIsInlineWs src.[cs] do
+                            invariant (0 <= cs && cs <= ce)
+                            cs <- cs + 1
+                        while ce > cs && fdIsInlineWs src.[ce - 1] do
+                            invariant (cs <= ce && ce <= e)
+                            ce <- ce - 1
+                        if cs >= ce then ok <- false
+                        else
+                            let leftColon = src.[cs] = 58
+                            let rightColon = src.[ce - 1] = 58
+                            let ds = if leftColon then cs + 1 else cs
+                            let de = if rightColon then ce - 1 else ce
+                            if ds >= de then ok <- false
+                            else
+                                let mutable di = ds
+                                while di < de && ok do
+                                    invariant (0 <= di && di <= de)
+                                    if src.[di] <> 45 then ok <- false
+                                    di <- di + 1
+                                if ok && cols < 64 then
+                                    scratch.[16 + cols] <-
+                                        if leftColon && rightColon then MD_ALIGN_CENTER
+                                        elif leftColon then MD_ALIGN_LEFT
+                                        elif rightColon then MD_ALIGN_RIGHT
+                                        else MD_ALIGN_NONE
+                                    cols <- cols + 1
+                        if cellE < e then p <- cellE + 1 else p <- e + 1
+                    if ok && cols > 0 then cols else 0
 
 /// Split one GFM pipe table row into cells and parse inlines into `rowId`.
 let mdParseTableRow (src: int array) (s0: int) (e0: int) (rowId: int) (colCnt: int) (isHeader: bool) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) (scratch: int array) (depth: int) : unit =
     require (meta.Length >= 8 && scratch.Length >= 80 && e0 >= 0 && e0 <= src.Length && depth >= 0 && depth < MD_MAX_DEPTH)
-    let mutable s = s0
-    let mutable e = e0
-    while s < e && fdIsInlineWs src.[s] do s <- s + 1
-    while e > s && fdIsInlineWs src.[e - 1] do e <- e - 1
-    if s < e && src.[s] = 124 then s <- s + 1
-    if e > s && src.[e - 1] = 124 && not (e - 2 >= s && src.[e - 2] = 92) then e <- e - 1
-    let mutable p = s
-    let mutable col = 0
-    while col < colCnt do
-        let mutable cellE = p
-        let mutable cont = true
-        while cont && cellE < e do
-            if src.[cellE] = 92 && cellE + 1 < e then cellE <- cellE + 2
-            elif src.[cellE] = 124 then cont <- false
-            else cellE <- cellE + 1
-        let mutable cs = p
-        let mutable ce = if cellE <= e then cellE else e
-        while cs < ce && fdIsInlineWs src.[cs] do cs <- cs + 1
-        while ce > cs && fdIsInlineWs src.[ce - 1] do ce <- ce - 1
-        let al = if col < 64 then scratch.[16 + col] else MD_ALIGN_NONE
-        let cellId = mdAllocNode nodes meta MD_TABLE_CELL al (if isHeader then 1 else 0) 0 0
-        if cellId >= 0 then
-            if cs >= 0 && cs < ce && ce <= e0 then
-                mdParseInlines src cs ce cellId nodes attrs textPool meta scratch (depth + 1)
-            mdAppendChild nodes rowId cellId
-        p <- if cellE < e then cellE + 1 else e
-        col <- col + 1
+    if s0 < 0 || s0 > e0 then ()
+    else
+        let mutable s = s0
+        let mutable e = e0
+        while s < e && fdIsInlineWs src.[s] do
+            invariant (0 <= s && s <= e)
+            s <- s + 1
+        while e > s && fdIsInlineWs src.[e - 1] do
+            invariant (s <= e && e <= e0)
+            e <- e - 1
+        if s < e && src.[s] = 124 then s <- s + 1
+        if e > s && src.[e - 1] = 124 && not (e - 2 >= s && src.[e - 2] = 92) then e <- e - 1
+        if s >= 0 && e >= s && e <= e0 then
+            let mutable p = s
+            let mutable col = 0
+            while col < colCnt do
+                let mutable cellE = if p < 0 then 0 elif p <= e then p else e
+                let mutable cont = true
+                while cont && cellE >= 0 && cellE < e do
+                    if src.[cellE] = 92 && cellE + 1 < e then cellE <- cellE + 2
+                    elif src.[cellE] = 124 then cont <- false
+                    else cellE <- cellE + 1
+                let mutable ce = if cellE < 0 then 0 elif cellE <= e then cellE else e
+                let mutable cs = if p < 0 then 0 elif p <= ce then p else ce
+                if cs >= 0 && ce >= cs && ce <= e then
+                    while cs < ce && fdIsInlineWs src.[cs] do
+                        invariant (0 <= cs && cs <= ce)
+                        cs <- cs + 1
+                    while ce > cs && fdIsInlineWs src.[ce - 1] do
+                        invariant (cs <= ce && ce <= e)
+                        ce <- ce - 1
+                let al = if col < 64 then scratch.[16 + col] else MD_ALIGN_NONE
+                let cellId = mdAllocNode nodes meta MD_TABLE_CELL al (if isHeader then 1 else 0) 0 0
+                if cellId >= 0 then
+                    if cs >= 0 && cs < ce && ce <= e0 then
+                        mdParseInlines src cs ce cellId nodes attrs textPool meta scratch (depth + 1)
+                    mdAppendChild nodes rowId cellId
+                p <- if cellE < e then cellE + 1 else e
+                col <- col + 1
 
 /// Try to parse a link reference definition `[label]: url "title"` on `[p .. eol)`.
 /// Returns true if parsed and appended to `parentId`.
 let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (meta: int array) : bool =
     require (meta.Length >= 8 && eol >= 0 && eol <= src.Length)
-    if p >= eol || src.[p] <> 91 || (p + 1 < eol && src.[p + 1] = 94) then false
+    if p < 0 || p >= eol || src.[p] <> 91 || (p + 1 < eol && src.[p + 1] = 94) then false
     else
         let cb = mdFindCloseBracket src p eol
         if cb <= p + 1 || cb + 1 >= eol || src.[cb + 1] <> 58 then false
         else
             let mutable q = cb + 2
-            while q < eol && fdIsInlineWs src.[q] do q <- q + 1
+            while q < eol && fdIsInlineWs src.[q] do
+                invariant (0 <= q && q <= eol)
+                q <- q + 1
             if q >= eol then false
             else
                 let mutable us = q
@@ -1247,19 +1333,25 @@ let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (node
                 if src.[q] = 60 then
                     us <- q + 1
                     q <- us
-                    while q < eol && src.[q] <> 62 do q <- q + 1
+                    while q < eol && src.[q] <> 62 do
+                        invariant (0 <= q)
+                        q <- q + 1
                     if q >= eol then false
                     else
                         ue <- q
                         q <- q + 1
-                        while q < eol && fdIsInlineWs src.[q] do q <- q + 1
+                        while q < eol && fdIsInlineWs src.[q] do
+                            invariant (0 <= q)
+                            q <- q + 1
                         let mutable tOff = -1
                         let mutable tLen = 0
                         if q < eol && (src.[q] = 34 || src.[q] = 39 || src.[q] = 40) then
                             let endQ = if src.[q] = 40 then 41 else src.[q]
                             let ts = q + 1
                             let mutable te = ts
-                            while te < eol && src.[te] <> endQ do te <- te + 1
+                            while te < eol && src.[te] <> endQ do
+                                invariant (0 <= te && te <= eol)
+                                te <- te + 1
                             if te < eol then
                                 tLen <- te - ts
                                 tOff <- mdPoolCopy src ts tLen textPool meta
@@ -1279,16 +1371,22 @@ let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (node
                             meta.[7] <- meta.[7] + 1
                         true
                 else
-                    while q < eol && not (fdIsInlineWs src.[q]) do q <- q + 1
+                    while q < eol && not (fdIsInlineWs src.[q]) do
+                        invariant (0 <= q && q <= eol)
+                        q <- q + 1
                     ue <- q
-                    while q < eol && fdIsInlineWs src.[q] do q <- q + 1
+                    while q < eol && fdIsInlineWs src.[q] do
+                        invariant (0 <= q && q <= eol)
+                        q <- q + 1
                     let mutable tOff = -1
                     let mutable tLen = 0
                     if q < eol && (src.[q] = 34 || src.[q] = 39 || src.[q] = 40) then
                         let endQ = if src.[q] = 40 then 41 else src.[q]
                         let ts = q + 1
                         let mutable te = ts
-                        while te < eol && src.[te] <> endQ do te <- te + 1
+                        while te < eol && src.[te] <> endQ do
+                            invariant (0 <= te && te <= eol)
+                            te <- te + 1
                         if te < eol then
                             tLen <- te - ts
                             tOff <- mdPoolCopy src ts tLen textPool meta
@@ -1311,7 +1409,7 @@ let mdTryParseLinkDef (src: int array) (p: int) (eol: int) (parentId: int) (node
 /// Check if line at `p` starts any block construct that interrupts a paragraph (zero allocations).
 let mdInterruptsParagraph (src: int array) (p: int) (eol: int) (endPos: int) : bool =
     require (eol >= 0 && eol <= src.Length)
-    if p >= eol then true
+    if p < 0 || p >= eol then true
     else
         let b = src.[p]
         if b = 35 then true // ATX heading
@@ -1346,9 +1444,9 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 let fmStart = mdNextLine src eol0 endPos
                 let mutable scan = fmStart
                 let mutable closeLine = -1
-                while scan < endPos && closeLine < 0 do
+                while scan >= 0 && scan < endPos && closeLine < 0 do
                     let le = mdFindEol src scan endPos
-                    if le - scan = 3 && src.[scan] = delim && src.[scan + 1] = delim && src.[scan + 2] = delim then
+                    if le - scan = 3 && scan + 2 < le && src.[scan] = delim && src.[scan + 1] = delim && src.[scan + 2] = delim then
                         closeLine <- scan
                     else
                         scan <- mdNextLine src le endPos
@@ -1361,11 +1459,11 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                     if fmn >= 0 then mdAppendChild nodes parentId fmn
                     let closeEol = mdFindEol src closeLine endPos
                     p <- mdNextLine src closeEol endPos
-        while p < endPos do
+        while p >= 0 && p < endPos do
             let lineStart = p
             let eol = mdFindEol src p endPos
             let (ind, contentP) = mdCountLeadingSpaces src p eol
-            if contentP >= eol then
+            if contentP < 0 || contentP >= eol then
                 // Blank line
                 p <- mdNextLine src eol endPos
             elif ind >= 4 then
@@ -1374,14 +1472,14 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 let mutable tp = dstStart
                 let mutable cur = lineStart
                 let mutable cont = true
-                while cont && cur < endPos do
+                while cont && cur >= 0 && cur < endPos do
                     let le = mdFindEol src cur endPos
                     let (ci, cp) = mdCountLeadingSpaces src cur le
-                    if cp >= le then
+                    if cp < 0 || cp >= le then
                         if tp >= 0 && tp < tpCap then textPool.[tp] <- 10; tp <- tp + 1
                         cur <- mdNextLine src le endPos
                     elif ci >= 4 then
-                        let stripStart = if cur + 4 <= le && src.[cur] <> 9 then cur + 4 else cp
+                        let stripStart = if cur + 4 <= le && cur < le && src.[cur] <> 9 then cur + 4 else cp
                         let slen = le - stripStart
                         if slen > 0 && tp >= 0 && tp + slen <= tpCap then
                             Array.blit src stripStart textPool tp slen
@@ -1390,7 +1488,7 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                         cur <- mdNextLine src le endPos
                     else cont <- false
                 // Trim trailing blank lines
-                while tp > dstStart + 1 && tp - 1 < tpCap && textPool.[tp - 1] = 10 && textPool.[tp - 2] = 10 do
+                while tp > dstStart + 1 && tp >= 2 && tp - 1 < tpCap && textPool.[tp - 1] = 10 && textPool.[tp - 2] = 10 do
                     tp <- tp - 1
                 meta.[2] <- tp
                 let cn = mdAllocNode nodes meta MD_CODE_BLOCK dstStart (tp - dstStart) 0 0
@@ -1400,29 +1498,43 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 // ATX Heading (`#`..`######` followed by space or EOL, GFM §4.2) + optional `{#id .cls}`
                 let mutable lvl = 0
                 let mutable q = contentP
-                while q < eol && src.[q] = 35 && lvl < 7 do lvl <- lvl + 1; q <- q + 1
-                if lvl >= 1 && lvl <= 6 && (q = eol || fdIsInlineWs src.[q]) then
+                while q < eol && src.[q] = 35 && lvl < 7 do
+                    invariant (0 <= q && q <= eol)
+                    lvl <- lvl + 1; q <- q + 1
+                if lvl >= 1 && lvl <= 6 && (q >= eol || fdIsInlineWs src.[q]) then
                     let mutable hs = q
-                    while hs < eol && fdIsInlineWs src.[hs] do hs <- hs + 1
+                    while hs < eol && fdIsInlineWs src.[hs] do
+                        invariant (0 <= hs && hs <= eol)
+                        hs <- hs + 1
                     let mutable he = eol
-                    while he > hs && fdIsInlineWs src.[he - 1] do he <- he - 1
+                    while he > hs && fdIsInlineWs src.[he - 1] do
+                        invariant (hs <= he && he <= eol)
+                        he <- he - 1
                     let mutable attrStart = -1
                     if he > hs && src.[he - 1] = 125 then
                         let mutable lb = he - 2
-                        while lb >= hs && src.[lb] <> 123 do lb <- lb - 1
-                        if lb >= hs && src.[lb] = 123 then
+                        while lb >= hs && src.[lb] <> 123 do
+                            invariant (lb < he)
+                            lb <- lb - 1
+                        if lb >= hs && lb < he && src.[lb] = 123 then
                             attrStart <- lb
                     let mutable textEnd =
-                        if attrStart >= 0 then
+                        if attrStart >= hs && attrStart <= he then
                             let mutable te = attrStart
-                            while te > hs && fdIsInlineWs src.[te - 1] do te <- te - 1
+                            while te > hs && fdIsInlineWs src.[te - 1] do
+                                invariant (hs <= te && te <= he)
+                                te <- te - 1
                             te
                         else he
+                    if textEnd < hs then textEnd <- hs
+                    if textEnd > eol then textEnd <- eol
                     let mutable hashBack = textEnd
-                    while hashBack > hs && src.[hashBack - 1] = 35 do hashBack <- hashBack - 1
-                    if hashBack < textEnd && (hashBack = hs || fdIsInlineWs src.[hashBack - 1]) then
+                    while hashBack > hs && hashBack <= eol && src.[hashBack - 1] = 35 do
+                        hashBack <- hashBack - 1
+                    if hashBack < textEnd && (hashBack = hs || (hashBack > 0 && hashBack <= eol && fdIsInlineWs src.[hashBack - 1])) then
                         textEnd <- hashBack
-                        while textEnd > hs && fdIsInlineWs src.[textEnd - 1] do textEnd <- textEnd - 1
+                        while textEnd > hs && textEnd <= eol && fdIsInlineWs src.[textEnd - 1] do
+                            textEnd <- textEnd - 1
                     mdComputeSlug src hs (textEnd - hs) textPool meta scratch 13
                     let hn = mdAllocNode nodes meta MD_HEADING lvl 0 scratch.[13] scratch.[14]
                     if hn >= 0 then
@@ -1445,24 +1557,34 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 let fCh = src.[contentP]
                 let mutable fLen = 0
                 let mutable q = contentP
-                while q < eol && src.[q] = fCh do fLen <- fLen + 1; q <- q + 1
-                while q < eol && fdIsInlineWs src.[q] do q <- q + 1
+                while q < eol && src.[q] = fCh do
+                    invariant (0 <= q && q <= eol)
+                    fLen <- fLen + 1; q <- q + 1
+                while q < eol && fdIsInlineWs src.[q] do
+                    invariant (0 <= q && q <= eol)
+                    q <- q + 1
                 let mutable infoE = eol
-                while infoE > q && fdIsInlineWs src.[infoE - 1] do infoE <- infoE - 1
+                while infoE > q && fdIsInlineWs src.[infoE - 1] do
+                    invariant (q <= infoE && infoE <= eol)
+                    infoE <- infoE - 1
                 let infoOff = mdPoolCopy src q (infoE - q) textPool meta
                 let infoLen = infoE - q
                 let mutable cur = mdNextLine src eol endPos
                 let bodyStart = meta.[2]
                 let mutable tp = bodyStart
                 let mutable closed = false
-                while cur < endPos && not closed do
+                while cur >= 0 && cur < endPos && not closed do
                     let le = mdFindEol src cur endPos
                     let (ci, cp) = mdCountLeadingSpaces src cur le
                     let mutable cCnt = 0
                     let mutable cq = cp
-                    if ci < 4 && cp < le && src.[cp] = fCh then
-                        while cq < le && src.[cq] = fCh do cCnt <- cCnt + 1; cq <- cq + 1
-                        while cq < le && fdIsInlineWs src.[cq] do cq <- cq + 1
+                    if ci < 4 && cp >= 0 && cp < le && src.[cp] = fCh then
+                        while cq < le && src.[cq] = fCh do
+                            invariant (0 <= cq && cq <= le)
+                            cCnt <- cCnt + 1; cq <- cq + 1
+                        while cq < le && fdIsInlineWs src.[cq] do
+                            invariant (0 <= cq && cq <= le)
+                            cq <- cq + 1
                     if cCnt >= fLen && cq = le then
                         closed <- true
                         cur <- mdNextLine src le endPos
@@ -1483,17 +1605,23 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 // Generic Directives: Container (`:::name[label]{attrs}` ... `:::`) OR Leaf (`::name[label]{attrs}`)
                 let mutable colons = 0
                 let mutable q = contentP
-                while q < eol && src.[q] = 58 do colons <- colons + 1; q <- q + 1
-                while q < eol && fdIsInlineWs src.[q] do q <- q + 1
+                while q < eol && src.[q] = 58 do
+                    invariant (0 <= q && q <= eol)
+                    colons <- colons + 1; q <- q + 1
+                while q < eol && fdIsInlineWs src.[q] do
+                    invariant (0 <= q && q <= eol)
+                    q <- q + 1
                 let ns = q
-                while q < eol && mdIsIdentChar src.[q] do q <- q + 1
+                while q < eol && mdIsIdentChar src.[q] do
+                    invariant (0 <= q && q <= eol)
+                    q <- q + 1
                 let nLen = q - ns
                 if colons >= 3 && nLen > 0 then
                     let nOff = mdPoolCopy src ns nLen textPool meta
                     let dn = mdAllocNode nodes meta MD_DIRECTIVE_CONTAINER colons 0 nOff nLen
                     let mutable afterP = q
                     if dn >= 0 then
-                        if afterP < eol && src.[afterP] = 91 then
+                        if afterP >= 0 && afterP < eol && src.[afterP] = 91 then
                             let cb = mdFindCloseBracket src afterP eol
                             if cb > afterP && cb >= 0 && cb < eol then
                                 let lblNode = mdAllocNode nodes meta MD_DIRECTIVE_LABEL 0 0 0 0
@@ -1501,31 +1629,40 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                                     mdParseInlines src (afterP + 1) cb lblNode nodes attrs textPool meta scratch (depth + 1)
                                     mdAppendChild nodes dn lblNode
                                 afterP <- cb + 1
-                        while afterP < eol && fdIsInlineWs src.[afterP] do afterP <- afterP + 1
-                        if afterP < eol && src.[afterP] = 123 then
-                            let _ = mdParseAttrBlock src afterP eol dn nodes attrs textPool meta
-                            ()
-                        elif afterP < eol then
-                            let mutable te = eol
-                            while te > afterP && fdIsInlineWs src.[te - 1] do te <- te - 1
-                            if te > afterP && te >= 0 && te <= eol then
-                                let lblNode = mdAllocNode nodes meta MD_DIRECTIVE_LABEL 0 0 0 0
-                                if lblNode >= 0 then
-                                    mdParseInlines src afterP te lblNode nodes attrs textPool meta scratch (depth + 1)
-                                    mdAppendChild nodes dn lblNode
+                        if afterP >= 0 && afterP <= eol then
+                            while afterP < eol && fdIsInlineWs src.[afterP] do
+                                invariant (0 <= afterP && afterP <= eol)
+                                afterP <- afterP + 1
+                            if afterP < eol && src.[afterP] = 123 then
+                                let _ = mdParseAttrBlock src afterP eol dn nodes attrs textPool meta
+                                ()
+                            elif afterP < eol then
+                                let mutable te = eol
+                                while te > afterP && fdIsInlineWs src.[te - 1] do
+                                    invariant (afterP <= te && te <= eol)
+                                    te <- te - 1
+                                if te > afterP && te >= 0 && te <= eol then
+                                    let lblNode = mdAllocNode nodes meta MD_DIRECTIVE_LABEL 0 0 0 0
+                                    if lblNode >= 0 then
+                                        mdParseInlines src afterP te lblNode nodes attrs textPool meta scratch (depth + 1)
+                                        mdAppendChild nodes dn lblNode
                     let bodyStart = mdNextLine src eol endPos
                     let mutable cur = bodyStart
                     let mutable bodyEnd = endPos
                     let mutable closed = false
                     let mutable nestDepth = 0
-                    while cur < endPos && not closed do
+                    while cur >= 0 && cur < endPos && not closed do
                         let le = mdFindEol src cur endPos
                         let (ci, cp) = mdCountLeadingSpaces src cur le
-                        if ci < 4 && cp < le && src.[cp] = 58 then
+                        if ci < 4 && cp >= 0 && cp < le && src.[cp] = 58 then
                             let mutable c2 = 0
                             let mutable cq = cp
-                            while cq < le && src.[cq] = 58 do c2 <- c2 + 1; cq <- cq + 1
-                            while cq < le && fdIsInlineWs src.[cq] do cq <- cq + 1
+                            while cq < le && src.[cq] = 58 do
+                                invariant (0 <= cq && cq <= le)
+                                c2 <- c2 + 1; cq <- cq + 1
+                            while cq < le && fdIsInlineWs src.[cq] do
+                                invariant (0 <= cq && cq <= le)
+                                cq <- cq + 1
                             if c2 >= 3 && cq < le && mdIsIdentChar src.[cq] then
                                 nestDepth <- nestDepth + 1
                                 cur <- mdNextLine src le endPos
@@ -1553,7 +1690,7 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                     let dn = mdAllocNode nodes meta MD_DIRECTIVE_LEAF 2 0 nOff nLen
                     let mutable afterP = q
                     if dn >= 0 then
-                        if afterP < eol && src.[afterP] = 91 then
+                        if afterP >= 0 && afterP < eol && src.[afterP] = 91 then
                             let cb = mdFindCloseBracket src afterP eol
                             if cb > afterP && cb >= 0 && cb < eol then
                                 let lblNode = mdAllocNode nodes meta MD_DIRECTIVE_LABEL 0 0 0 0
@@ -1561,10 +1698,13 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                                     mdParseInlines src (afterP + 1) cb lblNode nodes attrs textPool meta scratch (depth + 1)
                                     mdAppendChild nodes dn lblNode
                                 afterP <- cb + 1
-                        while afterP < eol && fdIsInlineWs src.[afterP] do afterP <- afterP + 1
-                        if afterP < eol && src.[afterP] = 123 then
-                            let _ = mdParseAttrBlock src afterP eol dn nodes attrs textPool meta
-                            ()
+                        if afterP >= 0 && afterP <= eol then
+                            while afterP < eol && fdIsInlineWs src.[afterP] do
+                                invariant (0 <= afterP && afterP <= eol)
+                                afterP <- afterP + 1
+                            if afterP < eol && src.[afterP] = 123 then
+                                let _ = mdParseAttrBlock src afterP eol dn nodes attrs textPool meta
+                                ()
                         mdAppendChild nodes parentId dn
                     p <- mdNextLine src eol endPos
                 else
@@ -1577,12 +1717,18 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 // Display math block (`$$ ... $$` single-line or multi-line)
                 let afterOpen = contentP + 2
                 let mutable trimmedEnd = eol
-                while trimmedEnd > afterOpen && fdIsInlineWs src.[trimmedEnd - 1] do trimmedEnd <- trimmedEnd - 1
+                while trimmedEnd > afterOpen && fdIsInlineWs src.[trimmedEnd - 1] do
+                    invariant (afterOpen <= trimmedEnd && trimmedEnd <= eol)
+                    trimmedEnd <- trimmedEnd - 1
                 if trimmedEnd >= afterOpen + 2 && src.[trimmedEnd - 1] = 36 && src.[trimmedEnd - 2] = 36 then
                     let mutable ms = afterOpen
                     let mutable me = trimmedEnd - 2
-                    while ms < me && fdIsInlineWs src.[ms] do ms <- ms + 1
-                    while me > ms && fdIsInlineWs src.[me - 1] do me <- me - 1
+                    while ms < me && fdIsInlineWs src.[ms] do
+                        invariant (0 <= ms && ms <= me)
+                        ms <- ms + 1
+                    while me > ms && fdIsInlineWs src.[me - 1] do
+                        invariant (ms <= me && me <= eol)
+                        me <- me - 1
                     let mOff = mdPoolCopy src ms (me - ms) textPool meta
                     let mn = mdAllocNode nodes meta MD_MATH_BLOCK mOff (me - ms) 0 0
                     if mn >= 0 then mdAppendChild nodes parentId mn
@@ -1592,10 +1738,10 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                     let mutable cur = bodyStart
                     let mutable bodyEnd = endPos
                     let mutable closed = false
-                    while cur < endPos && not closed do
+                    while cur >= 0 && cur < endPos && not closed do
                         let le = mdFindEol src cur endPos
                         let (_, cp) = mdCountLeadingSpaces src cur le
-                        if cp + 1 < le && src.[cp] = 36 && src.[cp + 1] = 36 then
+                        if cp >= 0 && cp + 1 < le && src.[cp] = 36 && src.[cp + 1] = 36 then
                             bodyEnd <- cur
                             closed <- true
                             cur <- mdNextLine src le endPos
@@ -1621,7 +1767,7 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 while cont && cur < endPos do
                     let le = mdFindEol src cur endPos
                     let (ci, cp) = mdCountLeadingSpaces src cur le
-                    if ci < 4 && cp < le && src.[cp] = 62 then
+                    if ci < 4 && cp >= 0 && cp < le && src.[cp] = 62 then
                         let s1 = if cp + 1 < le && src.[cp + 1] = 32 then cp + 2 else cp + 1
                         if lineIdx = 0 then
                             let ak = mdDetectAlertKind src s1 le
@@ -1718,10 +1864,14 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                             else contList <- false
                         else contList <- false
                     elif ci = baseInd && mdTryParseListMarker src cp le scratch 0 && scratch.[0] = isOrd then
-                        let mutable itemS = scratch.[2]
-                        while itemS < le && fdIsInlineWs src.[itemS] do itemS <- itemS + 1
+                        let itemS0 = scratch.[2]
+                        let mutable itemS = if itemS0 < 0 then 0 elif itemS0 <= le then itemS0 else le
+                        if itemS >= 0 && itemS <= le then
+                            while itemS < le && fdIsInlineWs src.[itemS] do
+                                invariant (0 <= itemS && itemS <= le)
+                                itemS <- itemS + 1
                         let mutable taskState = MD_TASK_NONE
-                        if itemS + 3 <= le && src.[itemS] = 91 && src.[itemS + 2] = 93 && (itemS + 3 = le || fdIsInlineWs src.[itemS + 3]) then
+                        if itemS >= 0 && itemS + 3 <= le && src.[itemS] = 91 && src.[itemS + 2] = 93 && (itemS + 3 >= le || fdIsInlineWs src.[itemS + 3]) then
                             if src.[itemS + 1] = 32 then
                                 taskState <- MD_TASK_UNCHECKED
                                 itemS <- if itemS + 4 <= le then itemS + 4 else le
@@ -1754,11 +1904,11 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                                 tp <- tp + slen0
                             if tp >= 0 && tp < tpCap then textPool.[tp] <- 10; tp <- tp + 1
                             let mutable moreSub = true
-                            while moreSub && cur < endPos do
+                            while moreSub && cur >= 0 && cur < endPos do
                                 let sle = mdFindEol src cur endPos
                                 let (si, scp) = mdCountLeadingSpaces src cur sle
                                 if scp < sle && si >= childMinInd then
-                                    let stripStart = if cur + childMinInd <= sle && src.[cur] <> 9 then cur + childMinInd else scp
+                                    let stripStart = if cur + childMinInd <= sle && cur < sle && src.[cur] <> 9 then cur + childMinInd else scp
                                     let slen = sle - stripStart
                                     if slen > 0 && tp >= 0 && tp + slen <= tpCap then
                                         Array.blit src stripStart textPool tp slen
@@ -1784,7 +1934,7 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 if fdStartsWithStr src contentP eol "<!--" then
                     let mutable closed = false
                     let mutable scan = contentP
-                    while scan + 2 < endPos && not closed do
+                    while scan >= 0 && scan + 2 < endPos && not closed do
                         if src.[scan] = 45 && src.[scan + 1] = 45 && src.[scan + 2] = 62 then
                             let ce = mdFindEol src (scan + 3) endPos
                             hEnd <- ce
@@ -1817,11 +1967,11 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                 let nextEol = if nextLineP < endPos then mdFindEol src nextLineP endPos else endPos
                 let (nextInd, nextCp) = if nextLineP < endPos then mdCountLeadingSpaces src nextLineP nextEol else (0, endPos)
                 let tblCols =
-                    if nextLineP < endPos && nextCp < nextEol && (src.[nextCp] = 124 || src.[nextCp] = 45 || src.[nextCp] = 58) then
+                    if nextLineP < endPos && nextEol <= endPos && nextCp >= 0 && nextCp < nextEol && (src.[nextCp] = 124 || src.[nextCp] = 45 || src.[nextCp] = 58) then
                         mdParseTableDelimRow src nextCp nextEol scratch
                     else 0
                 let setextLvl =
-                    if tblCols = 0 && nextLineP < endPos && nextCp < nextEol && (src.[nextCp] = 61 || src.[nextCp] = 45) then
+                    if tblCols = 0 && nextLineP < endPos && nextEol <= endPos && nextCp >= 0 && nextCp < nextEol && (src.[nextCp] = 61 || src.[nextCp] = 45) then
                         mdSetextLevel src nextCp nextEol
                     else 0
                 if tblCols > 0 then
@@ -1837,10 +1987,12 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                             let rle = mdFindEol src cur endPos
                             let (_, rcp) = mdCountLeadingSpaces src cur rle
                             let mutable hasPipe = false
-                            let mutable rk = rcp
-                            while rk < rle do
-                                if src.[rk] = 124 then hasPipe <- true
-                                rk <- rk + 1
+                            if rcp >= 0 then
+                                let mutable rk = rcp
+                                while rk < rle do
+                                    invariant (0 <= rk)
+                                    if src.[rk] = 124 then hasPipe <- true
+                                    rk <- rk + 1
                             if rcp < rle && hasPipe && not (mdInterruptsParagraph src rcp rle endPos) then
                                 let rowNode = mdAllocNode nodes meta MD_TABLE_ROW 0 tblCols 0 0
                                 if rowNode >= 0 then
@@ -2066,7 +2218,7 @@ let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (o
         let outCap = out.Length
         let mutable i = off
         let mutable op = pos.[0]
-        while i < endOff do
+        while i >= 0 && i < endOff do
             let runStart = i
             if inAttr then
                 let mutable simdOk = true
@@ -2077,7 +2229,7 @@ let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (o
                         let d = Bits.ctz m
                         if d >= 0 && d < 16 then i <- i + d
                         simdOk <- false
-                while i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 && textPool.[i] <> 34 do
+                while i >= 0 && i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 && textPool.[i] <> 34 do
                     i <- i + 1
             else
                 let mutable simdOk = true
@@ -2088,14 +2240,14 @@ let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (o
                         let d = Bits.ctz m
                         if d >= 0 && d < 16 then i <- i + d
                         simdOk <- false
-                while i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 do
+                while i >= 0 && i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 do
                     i <- i + 1
             if i > runStart then
                 let n = i - runStart
                 if op >= 0 && op + n <= outCap then
                     Array.blit textPool runStart out op n
                     op <- op + n
-            if i < endOff then
+            if i >= 0 && i < endOff then
                 pos.[0] <- op
                 let b = textPool.[i]
                 if b = 38 then fdEmitStr out pos "&amp;"
@@ -2150,9 +2302,11 @@ let rec mdRenderNodeHtml (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int ar
                 fdEmitStr out rState "<hr />\n"
             | MD_CODE_BLOCK ->
                 fdEmitStr out rState "<pre><code"
-                if a1 > 0 then
+                if a1 > 0 && a0 >= 0 then
                     let mutable langLen = 0
-                    while langLen < a1 && a0 + langLen < textPool.Length && not (fdIsInlineWs textPool.[a0 + langLen]) do langLen <- langLen + 1
+                    while langLen < a1 && a0 + langLen < textPool.Length && not (fdIsInlineWs textPool.[a0 + langLen]) do
+                        invariant (0 <= langLen)
+                        langLen <- langLen + 1
                     if langLen > 0 then
                         fdEmitStr out rState " class=\"language-"
                         mdEmitHtmlEscaped out rState textPool a0 langLen true
@@ -2425,7 +2579,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
                 let delim = if fdBytesEqStr textPool a0 a1 "toml" then "+++\n" else "---\n"
                 fdEmitStr out sState delim
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState delim
                 fdEmitByte out sState 10
@@ -2449,7 +2603,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
                 if a1 > 0 then fdEmitSlice out sState textPool a0 a1
                 fdEmitByte out sState 10
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState "```\n\n"
             | MD_BLOCKQUOTE | MD_ALERT ->
@@ -2470,37 +2624,43 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
                     if sState.[0] < startPos then startPos
                     elif sState.[0] > out.Length then out.Length
                     else sState.[0]
-                while endPos > startPos && out.[endPos - 1] = 10 do
-                    endPos <- endPos - 1
-                if endPos > startPos then
-                    let mutable nLines = 1
-                    let mutable sc = startPos
-                    while sc < endPos do
-                        if out.[sc] = 10 then nLines <- nLines + 1
-                        sc <- sc + 1
-                    let newEnd = endPos + nLines * 2
-                    if newEnd <= out.Length then
-                        let mutable r = endPos - 1
-                        let mutable w = newEnd - 1
-                        while r >= startPos && w >= startPos do
-                            let ch = out.[r]
-                            if ch = 10 && w >= startPos + 2 then
-                                out.[w] <- 32
-                                out.[w - 1] <- 62
-                                out.[w - 2] <- 10
-                                w <- w - 3
-                            else
-                                out.[w] <- ch
-                                w <- w - 1
-                            r <- r - 1
-                        if startPos + 1 < out.Length then
-                            out.[startPos] <- 62
-                            out.[startPos + 1] <- 32
-                        sState.[0] <- newEnd
-                        fdEmitStr out sState "\n\n"
+                if startPos >= 0 && endPos >= startPos && endPos <= out.Length then
+                    while endPos > startPos && out.[endPos - 1] = 10 do
+                        invariant (startPos <= endPos && endPos <= out.Length)
+                        endPos <- endPos - 1
+                    if endPos > startPos then
+                        let mutable nLines = 1
+                        let mutable sc = startPos
+                        while sc < endPos do
+                            invariant (startPos <= sc && sc <= endPos)
+                            if out.[sc] = 10 then nLines <- nLines + 1
+                            sc <- sc + 1
+                        let newEnd = endPos + nLines * 2
+                        if newEnd >= endPos && newEnd <= out.Length then
+                            let mutable r = endPos - 1
+                            let mutable w = newEnd - 1
+                            while r >= startPos && r < endPos && w >= startPos && w < newEnd do
+                                let ch = out.[r]
+                                if ch = 10 && w >= startPos + 2 then
+                                    out.[w] <- 32
+                                    out.[w - 1] <- 62
+                                    out.[w - 2] <- 10
+                                    w <- w - 3
+                                else
+                                    out.[w] <- ch
+                                    w <- w - 1
+                                r <- r - 1
+                            if startPos + 1 < out.Length then
+                                out.[startPos] <- 62
+                                out.[startPos + 1] <- 32
+                            sState.[0] <- newEnd
+                            fdEmitStr out sState "\n\n"
+                        else
+                            sState.[0] <- endPos
+                            fdEmitStr out sState "\n\n"
                     else
-                        sState.[0] <- endPos
-                        fdEmitStr out sState "\n\n"
+                        sState.[0] <- startPos
+                        fdEmitByte out sState 10
                 else
                     sState.[0] <- startPos
                     fdEmitByte out sState 10
@@ -2625,7 +2785,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
             | MD_MATH_BLOCK ->
                 fdEmitStr out sState "$$\n"
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState "$$\n\n"
             | MD_MATH_INLINE ->

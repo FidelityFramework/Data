@@ -61,14 +61,17 @@ let fdIsXmlNameChar (b: int) : bool =
 /// Copy string bytes into a fresh Pure-NTU `int array` (1 byte per element, 0..255).
 let fdStrToBytes (s: string) : int array =
     let n = s.Length
-    let buf : int array = Array.zeroCreate (if n > 0 then n else 1)
-    let mutable i = 0
-    while i < n do
-        invariant (0 <= i && i <= n)
-        decreases (n - i)
-        buf.[i] <- int s.[i]
-        i <- i + 1
-    buf
+    if n <= 0 then
+        Array.zeroCreate 1
+    else
+        let buf : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            buf.[i] <- int s.[i]
+            i <- i + 1
+        buf
 
 /// Convert slice `buf.[off .. off + len - 1]` into a `string` (overflow-safe bounds check).
 let fdSliceToStr (buf: int array) (off: int) (len: int) : string =
