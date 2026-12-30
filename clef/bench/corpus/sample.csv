@@ -1,5 +1,5 @@
 package,version,functions,obligations,proved,status,notes
-Fidelity.PHG,0.5.0,42,120,120,admitted,"zero deps, immutable SoA"
+PHG,0.5.0,42,120,120,admitted,"zero deps, immutable SoA"
 ClefArena,0.5.0,118,340,340,admitted,"lexer, parser, AST arena"
 ClefCompilerService,0.5.0,890,11200,4850,admitted,"typechecker, proofkernel"
 Alex,0.5.0,210,1800,1100,admitted,"passive MLIR emitter"

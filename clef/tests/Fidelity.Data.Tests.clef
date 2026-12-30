@@ -477,7 +477,7 @@ let runTomlTests (passed: int array) (failed: int array) : unit =
     t1 <- String.concat2 t1 "dec = 1_000_000\nhex = 0xdead_beef\noct = 0o755\nbin = 0b1010_0101\nneg = -42\n"
     t1 <- String.concat2 t1 "flt = 3.14\nok = true\ndt = 2026-12-08T10:55:00Z\nd = 2026-12-08\nt = 10:55:00\n"
     t1 <- String.concat2 t1 "ml = \"\"\"\nline1\nline2\"\"\"\na.b.c = 77\n"
-    t1 <- String.concat2 t1 "[deps]\n\"Fidelity.PHG\" = { path = \"../phg\" }\n[[items]]\nid = 1\n[[items]]\nid = 2\n"
+    t1 <- String.concat2 t1 "[deps]\n\"Example.Core\" = { path = \"../core\" }\n[[items]]\nid = 1\n[[items]]\nid = 2\n"
     let tb1 = fdStrToBytes t1
     let rc1 = tomlParseBytes tb1 t1.Length nodes textPool meta
     checkCond passed failed (rc1 = FD_OK) "toml: parse full TOML 1.0 doc"
@@ -496,8 +496,8 @@ let runTomlTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (tomlAsString nodes textPool (tomlTryGetPath nodes textPool r1 "package.ml") = "line1\nline2") "toml: multiline trimmed leading newline"
     checkCond passed failed (tomlAsInt nodes (tomlTryGetPath nodes textPool r1 "package.a.b.c") = 77) "toml: dotted key path"
     let depsId = tomlTryGetPath nodes textPool r1 "deps"
-    let phgDep = tomlTableFindStr nodes textPool depsId "Fidelity.PHG"
-    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool phgDep "path") = "../phg") "toml: quoted dotted key + inline table"
+    let coreDep = tomlTableFindStr nodes textPool depsId "Example.Core"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool coreDep "path") = "../core") "toml: quoted dotted key + inline table"
     let itemsId = tomlTryGetPath nodes textPool r1 "items"
     checkCond passed failed (tomlKind nodes itemsId = TOML_ARRAY && tomlChildCount nodes itemsId = 2) "toml: array-of-tables [[items]]"
 
@@ -509,15 +509,15 @@ let runTomlTests (passed: int array) (failed: int array) : unit =
     // 3. Strict TOML 1.0 rejections: duplicate key + extending sealed inline table
     let dup = "a = 1\na = 2\n"
     checkCond passed failed (tomlParseBytes (fdStrToBytes dup) dup.Length nodes textPool meta = FD_ERR_DUPLICATE) "toml: reject duplicate key"
-    let sealed = "[dependencies]\nFidelity.PHG = { path = \"a\" }\nFidelity.PHG.Mlir = { path = \"b\" }\n"
+    let sealed = "[dependencies]\nExample.Core = { path = \"a\" }\nExample.Core.Mlir = { path = \"b\" }\n"
     checkCond passed failed (tomlParseBytes (fdStrToBytes sealed) sealed.Length nodes textPool meta = FD_ERR_SEALED_TABLE) "toml: strict mode rejects extending sealed inline table"
     // 4. Fidproj mode allows flat dotted dependency aliases!
     let rcFid = tomlParseFidprojBytes (fdStrToBytes sealed) sealed.Length nodes textPool meta
     checkCond passed failed (rcFid = FD_OK) "toml: fidproj mode accepts dotted dependency aliases"
     let fDeps = tomlTryGetPath nodes textPool meta.[4] "dependencies"
-    let fPhg = tomlTableFindStr nodes textPool fDeps "Fidelity.PHG"
-    let fMlir = tomlTableFindStr nodes textPool fDeps "Fidelity.PHG.Mlir"
-    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool fPhg "path") = "a" && tomlAsString nodes textPool (tomlTableFindStr nodes textPool fMlir "path") = "b") "toml: fidproj resolves both Fidelity.PHG and Fidelity.PHG.Mlir"
+    let fCore = tomlTableFindStr nodes textPool fDeps "Example.Core"
+    let fMlir = tomlTableFindStr nodes textPool fDeps "Example.Core.Mlir"
+    checkCond passed failed (tomlAsString nodes textPool (tomlTableFindStr nodes textPool fCore "path") = "a" && tomlAsString nodes textPool (tomlTableFindStr nodes textPool fMlir "path") = "b") "toml: fidproj resolves both Example.Core and Example.Core.Mlir"
 
 let runCsvTests (passed: int array) (failed: int array) : unit =
     let rows = csvRowSoaCreate 256

@@ -1,10 +1,10 @@
 <workspace name="ClefWorkspace" version="0.6.0">
-  <package name="Fidelity.PHG" kind="library">
+  <package name="PHG" kind="library">
     <dependency name="none" optional="true"/>
     <summary proved="120" violated="0">Immutable SoA &amp; FPHGIDX4</summary>
   </package>
   <package name="Composer" kind="executable">
-    <dependency name="Fidelity.PHG"/>
+    <dependency name="PHG"/>
     <dependency name="ClefCompilerService"/>
     <dependency name="Alex"/>
     <summary proved="5770" violated="0">Self-hosted &lt;pure-clef&gt; toolchain</summary>

@@ -7,8 +7,8 @@ open Fidelity.Data.SpanScanner
 //   ints with `_`, floats (`inf`/`nan`/exp), booleans, RFC 3339 datetimes/dates/times,
 //   arrays, inline tables (sealed!), `[table]`, `[[array_of_tables]]`, dotted keys.
 // - Also supports `tomlParseBytesEx(..., allowFlatDepKeys)` for legacy `.fidproj`
-//   unquoted dotted dependency aliases (`Fidelity.PHG = { path = "..." }` alongside
-//   `Fidelity.PHG.Mlir = { path = "..." }`) while keeping strict TOML 1.0 default!
+//   unquoted dotted dependency aliases (`Example.Core = { path = "..." }` alongside
+//   `Example.Core.Mlir = { path = "..." }`) while keeping strict TOML 1.0 default!
 // - RFC 0007 Arena-backed StructOfArrays:
 //     TomlNodeSoA (8 CacheLine-aligned columns per node):
 //       Kind (TOML_STRING..TOML_TABLE), Data0, Data1, KeyOff, KeyLen,
@@ -735,7 +735,7 @@ let tomlParseHeader (src: int array) (srcLen: int) (posRef: int array) (sp: int 
                         ok
 
 /// Parse TOML 1.0 document. When `allowFlatDepKeys` is true, unquoted dotted keys directly inside `[dependencies]`
-/// (such as `Fidelity.PHG.Mlir = { path = "..." }`) are kept as literal flat keys for `.fidproj` compatibility.
+/// (such as `Example.Core.Mlir = { path = "..." }`) are kept as literal flat keys for `.fidproj` compatibility.
 let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (textPool: int array) (meta: int array) (allowFlatDepKeys: bool) : int =
     require (meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     tomlReset meta
@@ -763,7 +763,7 @@ let tomlParseBytesEx (src: int array) (srcLen: int) (nodes: TomlNodeSoA) (textPo
                 else
                     // Key-value pair inside `curTbl`
                     if allowFlatDepKeys && inDepsSection && src.[p0] <> 34 && src.[p0] <> 39 then
-                        // Read flat dotted alias up to `=` or ws (e.g. `Fidelity.PHG.Mlir = { path = "..." }`)
+                        // Read flat dotted alias up to `=` or ws (e.g. `Example.Core.Mlir = { path = "..." }`)
                         let mutable pk = p0
                         while pk < srcLen && (fdIsBareKeyChar src.[pk] || src.[pk] = 46) do
                             pk <- pk + 1
