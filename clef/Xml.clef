@@ -1,5 +1,5 @@
-module Fidelity.Data.Xml
-open Fidelity.Data.SpanScanner
+module Data.Xml
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation XML Parser & Serializer

@@ -1,5 +1,5 @@
-module Fidelity.Data.Markdown
-open Fidelity.Data.SpanScanner
+module Data.Markdown
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation Markdown (GFM + Directives + Hypergraph) Processor

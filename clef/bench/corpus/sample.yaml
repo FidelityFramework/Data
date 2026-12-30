@@ -5,7 +5,7 @@ workspace:
   pure_clef: true
   word_size: 64
 packages:
-  - name: Fidelity.Data
+  - name: Data
     kind: library
     formats:
       - toml

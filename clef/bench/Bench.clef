@@ -1,13 +1,13 @@
-module Fidelity.Data.Bench
+module Data.Bench
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
-open Fidelity.Data.Toml
-open Fidelity.Data.Csv
-open Fidelity.Data.Yaml
-open Fidelity.Data.Xml
-open Fidelity.Data.Markdown
+open Data.SpanScanner
+open Data.Json
+open Data.Toml
+open Data.Csv
+open Data.Yaml
+open Data.Xml
+open Data.Markdown
 
 [<FidelityExtern("kernel32", "QueryPerformanceCounter", Ret = Sint32)>]
 val w_qpc ([<Abi(Sint64)>] outTick: outref<int array>) : int
@@ -40,7 +40,7 @@ let printRow (label: string) (iters: int) (bytes: int) (elapsedUs: int) (acc: in
 
 [<EntryPoint>]
 let main () : int =
-    let dir = "C:/wk/ClefWorkspace/Fidelity.Data/clef/bench/corpus/"
+    let dir = "C:/wk/ClefWorkspace/Data/clef/bench/corpus/"
     let st : int array = Array.zeroCreate 64
     let tomlBuf = readFileBytes (String.concat2 dir "sample.toml") st
     let tomlLen = st.[(stSlotIdx StateSlot.SrcLen)]
@@ -76,7 +76,7 @@ let main () : int =
     let outBuf : int array = Array.zeroCreate 65536
     let iters = 5000
 
-    Console.writeln "=== Pure-Clef Native Fidelity.Data Benchmark (5000 iters, zero-alloc SoA) ==="
+    Console.writeln "=== Pure-Clef Native Data Benchmark (5000 iters, zero-alloc SoA) ==="
 
     // 1. TOML parse
     let mutable acc = 0

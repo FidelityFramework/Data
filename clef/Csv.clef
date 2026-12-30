@@ -1,5 +1,5 @@
-module Fidelity.Data.Csv
-open Fidelity.Data.SpanScanner
+module Data.Csv
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation RFC 4180 CSV / TSV Parser & Serializer

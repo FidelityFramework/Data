@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Data.Tests"
+name = "Data.Tests"
 version = "0.6.0"
 
 [compilation]
@@ -9,10 +9,10 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Data = { path = "../Fidelity.Data.fidproj" }
+Data = { path = "../Data.fidproj" }
 
 [build]
 output_kind = "executable"
 sources = [
-    "Fidelity.Data.Tests.clef"
+    "Data.Tests.clef"
 ]

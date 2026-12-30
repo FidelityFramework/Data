@@ -19,7 +19,7 @@ ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
 ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
 "Alex" = { path = "../../../../Alex/src/Alex/Alex.fidproj" }
 "Clef.LSP" = { path = "../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
-"Fidelity.Data" = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj", features = ["toml", "json"] }
+"Data" = { path = "../../../../Data/clef/Data.fidproj", features = ["toml", "json"] }
 
 [build]
 output_kind = "executable"
@@ -34,7 +34,7 @@ sources = [
 name = "Ranvier"
 version = "0.5.0"
 sha256 = "853b54a73c3129f4778d82492c668f51f402a7a0b90c2af1b8e7796185fbfb6d"
-deps = ["Fidelity.Data", "BAREWire"]
+deps = ["Data", "BAREWire"]
 
 [[package_lock]]
 name = "Ranvier.View"

@@ -1,11 +1,11 @@
-module Fidelity.Data.Tests
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
-open Fidelity.Data.Toml
-open Fidelity.Data.Csv
-open Fidelity.Data.Yaml
-open Fidelity.Data.Xml
-open Fidelity.Data.Markdown
+module Data.Tests
+open Data.SpanScanner
+open Data.Json
+open Data.Toml
+open Data.Csv
+open Data.Yaml
+open Data.Xml
+open Data.Markdown
 
 let checkCond (passed: int array) (failed: int array) (cond: bool) (label: string) : unit =
     if cond then
@@ -541,7 +541,7 @@ let runYamlTests (passed: int array) (failed: int array) : unit =
     let meta : int array = Array.zeroCreate 8
     let outBuf : int array = Array.zeroCreate 16384
 
-    let y1 = "# comment\nworkspace:\n  name: Clef\n  pure: true\npackages:\n  - name: Fidelity.Data\n    kind: library\n  - name: Composer\n    kind: executable\nflow: [a, b, c]\nempty: null\n"
+    let y1 = "# comment\nworkspace:\n  name: Clef\n  pure: true\npackages:\n  - name: Data\n    kind: library\n  - name: Composer\n    kind: executable\nflow: [a, b, c]\nempty: null\n"
     let rc = yamlParseBytes (fdStrToBytes y1) y1.Length nodes textPool meta
     checkCond passed failed (rc = FD_OK) "yaml: parse nested block + flow + null"
     let r = meta.[4]
@@ -601,7 +601,7 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     let meta : int array = Array.zeroCreate 12
     let outBuf : int array = Array.zeroCreate 65536
 
-    // 1. YAML frontmatter (composed into Fidelity.Data.Yaml!) + ATX/Setext headings + attrs + code + math
+    // 1. YAML frontmatter (composed into Data.Yaml!) + ATX/Setext headings + attrs + code + math
     let md1 = "---\ntitle: Clef Docs\nversion: 1\n---\n\n# Welcome ### {#intro .hero}\n\nSetext Title\n============\n\n```clef\nlet x = 1 + 2\n```\n\n    indented()\n\n$$\nE = mc^2\n$$\n"
     let rc1 = mdParseBytes (fdStrToBytes md1) md1.Length nodes attrs textPool edges meta
     checkCond passed failed (rc1 = FD_OK) "md: parse frontmatter + headings + code + math"
@@ -609,13 +609,13 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     checkCond passed failed (mdChildCount nodes r1 = 6) "md: doc1 has 6 top-level blocks"
     let fm1 = mdChild nodes r1 0
     checkCond passed failed (mdKind nodes fm1 = MD_FRONTMATTER && mdAux nodes textPool fm1 = "yaml") "md: yaml frontmatter detected"
-    // Compose extracted YAML frontmatter directly into Fidelity.Data.Yaml!
+    // Compose extracted YAML frontmatter directly into Data.Yaml!
     let yNodes = yamlNodeSoaCreate 128
     let yPool : int array = Array.zeroCreate 4096
     let yMeta : int array = Array.zeroCreate 8
     let fmText = mdText nodes textPool fm1
     let yRc = yamlParseBytes (fdStrToBytes fmText) fmText.Length yNodes yPool yMeta
-    checkCond passed failed (yRc = FD_OK && yamlAsString yNodes yPool (yamlProp yNodes yPool yMeta.[4] "title") = "Clef Docs") "md: frontmatter composes cleanly with Fidelity.Data.Yaml"
+    checkCond passed failed (yRc = FD_OK && yamlAsString yNodes yPool (yamlProp yNodes yPool yMeta.[4] "title") = "Clef Docs") "md: frontmatter composes cleanly with Data.Yaml"
     let h1 = mdChild nodes r1 1
     checkCond passed failed (mdKind nodes h1 = MD_HEADING && mdData0 nodes h1 = 1 && mdAttr nodes attrs textPool h1 "id" = "intro" && mdAttr nodes attrs textPool h1 "class" = "hero") "md: ATX heading level 1 + {#intro .hero}"
     checkCond passed failed (mdText nodes textPool (mdChild nodes h1 0) = "Welcome") "md: ATX closing ### stripped"
@@ -628,7 +628,7 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     let mb1 = mdChild nodes r1 5
     checkCond passed failed (mdKind nodes mb1 = MD_MATH_BLOCK && mdText nodes textPool mb1 = "E = mc^2\n") "md: display math block"
 
-    // 2. TOML frontmatter (`+++`) composed directly into Fidelity.Data.Toml!
+    // 2. TOML frontmatter (`+++`) composed directly into Data.Toml!
     let mdToml = "+++\nname = \"Hypergraph\"\n+++\n\n---\n"
     let rcT = mdParseBytes (fdStrToBytes mdToml) mdToml.Length nodes attrs textPool edges meta
     checkCond passed failed (rcT = FD_OK && mdChildCount nodes meta.[5] = 2) "md: TOML frontmatter + thematic break"
@@ -638,7 +638,7 @@ let runMarkdownTests (passed: int array) (failed: int array) : unit =
     let tPool : int array = Array.zeroCreate 4096
     let tMeta : int array = Array.zeroCreate 8
     let tStr = mdText nodes textPool fmT
-    checkCond passed failed (tomlParseBytes (fdStrToBytes tStr) tStr.Length tNodes tPool tMeta = FD_OK && tomlAsString tNodes tPool (tomlTryGetPath tNodes tPool tMeta.[4] "name") = "Hypergraph") "md: TOML frontmatter composes with Fidelity.Data.Toml"
+    checkCond passed failed (tomlParseBytes (fdStrToBytes tStr) tStr.Length tNodes tPool tMeta = FD_OK && tomlAsString tNodes tPool (tomlTryGetPath tNodes tPool tMeta.[4] "name") = "Hypergraph") "md: TOML frontmatter composes with Data.Toml"
     checkCond passed failed (mdKind nodes (mdChild nodes meta.[5] 1) = MD_THEMATIC_BREAK) "md: thematic break"
 
     // 3. GitHub Alerts (all 5) + Nested Blockquotes + Lists + Ordered start + Task lists
@@ -789,5 +789,5 @@ let main (_: string array) : int =
     runYamlTests passed failed
     runXmlTests passed failed
     runMarkdownTests passed failed
-    Console.writeln (String.concat2 "Fidelity.Data Pure-Clef Tests: " (String.concat2 (Format.int passed.[0]) (String.concat2 " passed, " (String.concat2 (Format.int failed.[0]) " failed"))))
+    Console.writeln (String.concat2 "Data Pure-Clef Tests: " (String.concat2 (Format.int passed.[0]) (String.concat2 " passed, " (String.concat2 (Format.int failed.[0]) " failed"))))
     if failed.[0] = 0 then 0 else 1

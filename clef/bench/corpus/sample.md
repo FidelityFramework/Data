@@ -1,15 +1,15 @@
 ---
-title: Fidelity.Data Hypergraph Architecture
+title: Data Hypergraph Architecture
 version: 0.6.0
 status: settled
 ---
 
-# Fidelity.Data Architecture {#arch-top .spec-header}
+# Data Architecture {#arch-top .spec-header}
 
 Program Hypergraph Overview
 ===========================
 
-Fidelity.Data parses structured formats directly into **flat, zero-allocation SoA arenas** with *compile-time* ProofKernel verification (`0` violated, `0` unsettled) and $O(n)$ linear scanning — see [the spec][SPEC], [PHG][], [top](#arch-top), [callout](#warn1), :badge[v0.6]{.pill color="blue"}, and footnote[^fn1].
+Data parses structured formats directly into **flat, zero-allocation SoA arenas** with *compile-time* ProofKernel verification (`0` violated, `0` unsettled) and $O(n)$ linear scanning — see [the spec][SPEC], [PHG][], [top](#arch-top), [callout](#warn1), :badge[v0.6]{.pill color="blue"}, and footnote[^fn1].
 
 > [!IMPORTANT]
 > All tables are pre-allocated `int array` buffers with fail-closed `FD_ERR_OVERFLOW` and `FD_ERR_DEPTH` guards.

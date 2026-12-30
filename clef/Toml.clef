@@ -1,5 +1,5 @@
-module Fidelity.Data.Toml
-open Fidelity.Data.SpanScanner
+module Data.Toml
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation TOML 1.0 Parser, Query Engine & Serializer

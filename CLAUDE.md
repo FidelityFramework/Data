@@ -1,12 +1,12 @@
-# Fidelity.Data — Agent Rules, Anti-Drift Contract & Specification Authority
+# Data — Agent Rules, Anti-Drift Contract & Specification Authority
 
-- **Repository Role:** Pure-Clef self-hosting RFC data-format parsers and emitters (`clef/Fidelity.Data.fidproj`: TOML, XML, JSON, CSV, YAML, Markdown, vectorized `SpanScanner.clef`) consumed directly by `Composer` and `Farscape`.
+- **Repository Role:** Pure-Clef self-hosting RFC data-format parsers and emitters (`clef/Data.fidproj`: TOML, XML, JSON, CSV, YAML, Markdown, vectorized `SpanScanner.clef`) consumed directly by `Composer` and `Farscape`.
 - **Governing Spec Chapters (under `$SpecRoot`):** `spec/06-types.md`, `spec/07-expressions.md`, `spec/09-representation.md`, `spec/04-erasable-contracts.md`.
 - **Repo-Specific Invariants:**
   - Zero exceptions (`Result`-based error handling only), zero reflection, zero `FSharp.Core` shadow types, native RFC 0008 syntax (`type ... : struct`, `let literal`, no literal tab whitespace `CLEF2009`).
   - Public parser/emitter helpers consumed by `Composer` (`Composer/src/Composer.fidproj`) MUST remain contract-verified (`sat: 0`).
 - **Mandatory Verification:**
-  - `clef compile clef/tests/Fidelity.Data.Tests.fidproj --check-only --analysis --no-cache` (and native test binary execution)
+  - `clef compile clef/tests/Data.Tests.fidproj --check-only --analysis --no-cache` (and native test binary execution)
   - `clef compile C:\wk\ClefWorkspace\Composer\src\Composer.fidproj --check-only --analysis --no-cache` (downstream compiler consumer check)
   - `& "$SpecRoot\build.ps1" ci` and `& "$SpecRoot\build.ps1" runners run --name extraction-drift-gate`
 

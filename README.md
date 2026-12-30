@@ -1,6 +1,6 @@
-# Fidelity.Data
+# Data
 
-Fidelity.Data parses and writes data formats in Clef. The [library manifest](clef/Fidelity.Data.fidproj) lists six format modules that share [SpanScanner](clef/SpanScanner.clef).
+Data parses and writes data formats in Clef. The [library manifest](clef/Data.fidproj) lists six format modules that share [SpanScanner](clef/SpanScanner.clef).
 
 | Format | Parser | Source |
 | --- | --- | --- |
@@ -17,14 +17,14 @@ For an application in a sibling directory, add the library to the dependencies i
 
 ```toml
 [dependencies]
-Fidelity.Data = { path = "../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Data = { path = "../Data/clef/Data.fidproj" }
 ```
 
 The caller supplies the input bytes and storage for the parsed document. For example, the JSON parser returns a status code and writes the root node index to `meta.[4]` on success.
 
 ```clef
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 
 let countFields () : int option =
     let bytes = fdStrToBytes "{\"items\":3}"
@@ -36,18 +36,18 @@ let countFields () : int option =
     else None
 ```
 
-See the [test cases](clef/tests/Fidelity.Data.Tests.clef) for field lookup, error handling, and examples for each format.
+See the [test cases](clef/tests/Data.Tests.clef) for field lookup, error handling, and examples for each format.
 
 ## Check and run the tests
 
 Run these commands from the repository root with the self-hosted `clef` toolchain on your path.
 
 ```sh
-clef check clef/tests/Fidelity.Data.Tests.fidproj --analysis --no-cache
-clef run clef/tests/Fidelity.Data.Tests.fidproj
+clef check clef/tests/Data.Tests.fidproj --analysis --no-cache
+clef run clef/tests/Data.Tests.fidproj
 ```
 
-The [benchmark project](clef/bench/Fidelity.Data.Bench.fidproj) also references sibling checkouts of clef and Composer.
+The [benchmark project](clef/bench/Data.Bench.fidproj) also references sibling checkouts of clef and Composer.
 
 ## License
 

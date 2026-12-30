@@ -1,5 +1,5 @@
-module Fidelity.Data.Yaml
-open Fidelity.Data.SpanScanner
+module Data.Yaml
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation YAML 1.2 Block/Flow Parser & Serializer
