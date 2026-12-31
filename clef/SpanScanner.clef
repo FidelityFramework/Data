@@ -340,7 +340,7 @@ let fdEmitInt (out: int array) (pos: int array) (v: int) : unit =
             k <- k + 1
         // Reverse written digits in-place inside `out` (zero allocation!)
         let endP = pos.[0]
-        if startP >= 0 && endP <= out.Length && endP - startP > 1 then
+        if startP >= 0 && endP >= startP && endP <= out.Length && endP - startP > 1 then
             let mutable lo = startP
             let mutable hi = endP - 1
             while lo < hi do

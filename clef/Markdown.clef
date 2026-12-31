@@ -358,7 +358,7 @@ let mdComputeSlug (src: int array) (off: int) (len: int) (textPool: int array) (
     let dstStart = meta.[2]
     let mutable tp = dstStart
     let tpCap = textPool.Length
-    if off >= 0 && len > 0 && off + len <= src.Length then
+    if off >= 0 && len > 0 && off <= src.Length && len <= src.Length && off + len <= src.Length then
         let mutable i = 0
         let mutable prevDash = false
         while i < len do
