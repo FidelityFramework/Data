@@ -280,7 +280,7 @@ let xmlParseOpenAttrs (src: int array) (srcLen: int) (scratch: int array) (attrs
 let xmlParseTagOrSpecial (src: int array) (srcLen: int) (scratch: int array) (nodes: XmlNodeSoA) (textPool: int array) (meta: int array) (elemId: int) (nOff: int) (nameLen: int) : int =
     require (scratch.Length >= 6 && meta.Length >= 8 && srcLen >= 0 && srcLen <= src.Length)
     let mutable p = scratch.[0]
-    if p < 0 then -1
+    if p < 0 || p >= srcLen then -1
     elif p + 1 < srcLen && src.[p + 1] = 47 then
         p <- p + 2
         let cStart = p
