@@ -2,6 +2,8 @@
 
 Data parses and writes data formats in Clef. The [library manifest](clef/Data.fidproj) lists six format modules that share [SpanScanner](clef/SpanScanner.clef).
 
+[Issues](https://forge.brdpt.dev/FidelityFramework/Data/issues) | [Milestones](https://forge.brdpt.dev/FidelityFramework/Data/milestones)
+
 | Format | Parser | Source |
 | --- | --- | --- |
 | JSON | `jsonParseBytes`, `jsonParseBorrowed` | [Json.clef](clef/Json.clef) |
