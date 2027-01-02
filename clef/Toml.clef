@@ -895,7 +895,7 @@ let tomlAsBool (nodes: TomlNodeSoA) (id: int) : int =
 let tomlEmitKey (out: int array) (pos: int array) (textPool: int array) (kOff: int) (kLen: int) : unit =
     require (pos.Length >= 1)
     let mutable isBare = false
-    if kLen > 0 && kOff >= 0 && kOff + kLen <= textPool.Length then
+    if kLen > 0 && kOff >= 0 && kOff <= textPool.Length - kLen then
         isBare <- true
         let mutable i = 0
         while i < kLen && isBare do
@@ -908,7 +908,7 @@ let tomlEmitKey (out: int array) (pos: int array) (textPool: int array) (kOff: i
         fdEmitByte out pos 34
         if kOff >= 0 && kLen > 0 then
             let mutable j = 0
-            while j < kLen && kOff + j < textPool.Length do
+            while j < kLen && kOff < textPool.Length - j do
                 invariant (0 <= j && j <= kLen)
                 let b = textPool.[kOff + j]
                 if b = 34 then fdEmitStr out pos "\\\""

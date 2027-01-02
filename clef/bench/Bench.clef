@@ -39,21 +39,21 @@ let printRow (label: string) (iters: int) (bytes: int) (elapsedUs: int) (acc: in
                                                     (String.concat2 " MB/s | acc=" (Format.int acc)))))))))))))
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let dir = "C:/wk/ClefWorkspace/Data/clef/bench/corpus/"
     let st : int array = Array.zeroCreate 64
     let tomlBuf = readFileBytes (String.concat2 dir "sample.toml") st
-    let tomlLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let tomlLen = tomlBuf.Length
     let jsonBuf = readFileBytes (String.concat2 dir "sample.json") st
-    let jsonLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let jsonLen = jsonBuf.Length
     let csvBuf  = readFileBytes (String.concat2 dir "sample.csv") st
-    let csvLen  = st.[(stSlotIdx StateSlot.SrcLen)]
+    let csvLen  = csvBuf.Length
     let yamlBuf = readFileBytes (String.concat2 dir "sample.yaml") st
-    let yamlLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let yamlLen = yamlBuf.Length
     let xmlBuf  = readFileBytes (String.concat2 dir "sample.xml") st
-    let xmlLen  = st.[(stSlotIdx StateSlot.SrcLen)]
+    let xmlLen  = xmlBuf.Length
     let mdBuf   = readFileBytes (String.concat2 dir "sample.md") st
-    let mdLen   = st.[(stSlotIdx StateSlot.SrcLen)]
+    let mdLen   = mdBuf.Length
 
     let freq : int array = Array.zeroCreate 1
     let t0 : int array = Array.zeroCreate 1

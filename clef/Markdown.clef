@@ -301,7 +301,7 @@ let mdPoolStr (s: string) (textPool: int array) (meta: int array) : int =
     let dst = meta.[2]
     let n = s.Length
     if n <= 0 then dst
-    elif dst >= 0 && dst + n <= textPool.Length then
+    elif dst >= 0 && dst <= textPool.Length - n then
         let mutable i = 0
         while i < n do
             invariant (0 <= i && i <= n)
@@ -328,29 +328,31 @@ let mdIsAsciiPunct (b: int) : bool =
 
 /// Case-insensitive, whitespace-collapsed label equality per GFM §4.7.
 let mdLabelEq (a: int array) (ao: int) (al: int) (b: int array) (bo: int) (bl: int) : bool =
-    if ao < 0 || bo < 0 || al < 0 || bl < 0 || ao + al > a.Length || bo + bl > b.Length then false
+    if ao < 0 || bo < 0 || al < 0 || bl < 0 || ao > a.Length - al || bo > b.Length - bl then false
     else
-        let mutable ia = ao
         let ea = ao + al
-        let mutable ib = bo
         let eb = bo + bl
-        while ia < ea && fdIsWs a.[ia] do ia <- ia + 1
-        let mutable eaa = ea
-        while eaa > ia && fdIsWs a.[eaa - 1] do eaa <- eaa - 1
-        while ib < eb && fdIsWs b.[ib] do ib <- ib + 1
-        let mutable ebb = eb
-        while ebb > ib && fdIsWs b.[ebb - 1] do ebb <- ebb - 1
-        let mutable ok = true
-        while ok && ia < eaa && ib < ebb do
-            if fdIsWs a.[ia] && fdIsWs b.[ib] then
-                while ia < eaa && fdIsWs a.[ia] do ia <- ia + 1
-                while ib < ebb && fdIsWs b.[ib] do ib <- ib + 1
-            elif mdToLowerAscii a.[ia] = mdToLowerAscii b.[ib] then
-                ia <- ia + 1
-                ib <- ib + 1
-            else
-                ok <- false
-        ok && ia = eaa && ib = ebb
+        if ea < ao || ea > a.Length || eb < bo || eb > b.Length then false
+        else
+            let mutable ia = ao
+            let mutable ib = bo
+            while ia >= 0 && ia < ea && ia < a.Length && fdIsWs a.[ia] do ia <- ia + 1
+            let mutable eaa = ea
+            while eaa > ia && eaa <= a.Length && fdIsWs a.[eaa - 1] do eaa <- eaa - 1
+            while ib >= 0 && ib < eb && ib < b.Length && fdIsWs b.[ib] do ib <- ib + 1
+            let mutable ebb = eb
+            while ebb > ib && ebb <= b.Length && fdIsWs b.[ebb - 1] do ebb <- ebb - 1
+            let mutable ok = true
+            while ok && ia >= 0 && ia < eaa && ia < a.Length && ib >= 0 && ib < ebb && ib < b.Length do
+                if fdIsWs a.[ia] && fdIsWs b.[ib] then
+                    while ia < eaa && ia < a.Length && fdIsWs a.[ia] do ia <- ia + 1
+                    while ib < ebb && ib < b.Length && fdIsWs b.[ib] do ib <- ib + 1
+                elif mdToLowerAscii a.[ia] = mdToLowerAscii b.[ib] then
+                    ia <- ia + 1
+                    ib <- ib + 1
+                else
+                    ok <- false
+            ok && ia = eaa && ib = ebb
 
 /// Compute GitHub-style slug from textPool/src slice into `textPool`, writing `(off, len)` to `outSpan.[outOff..outOff+1]`.
 let mdComputeSlug (src: int array) (off: int) (len: int) (textPool: int array) (meta: int array) (outSpan: int array) (outOff: int) : unit =
@@ -830,7 +832,7 @@ let rec mdParseInlines (src: int array) (s: int) (e: int) (parentId: int) (nodes
                         let mutable cOff = dst
                         let mutable cLen = cp - dst
                         meta.[2] <- cp
-                        if cLen >= 2 && cOff >= 0 && cOff + cLen <= tpCap && textPool.[cOff] = 32 && textPool.[cOff + cLen - 1] = 32 then
+                        if cLen >= 2 && cOff >= 0 && cOff <= tpCap - cLen && cOff <= textPool.Length - cLen && textPool.[cOff] = 32 && textPool.[cOff + cLen - 1] = 32 then
                             let mutable allSpace = true
                             let mutable si = 0
                             while si < cLen && allSpace do
@@ -1741,7 +1743,7 @@ let rec mdParseBlocks (src: int array) (startPos: int) (endPos: int) (parentId: 
                     while cur >= 0 && cur < endPos && not closed do
                         let le = mdFindEol src cur endPos
                         let (_, cp) = mdCountLeadingSpaces src cur le
-                        if cp >= 0 && cp + 1 < le && src.[cp] = 36 && src.[cp + 1] = 36 then
+                        if cp >= 0 && cp < le - 1 && le <= src.Length && src.[cp] = 36 && src.[cp + 1] = 36 then
                             bodyEnd <- cur
                             closed <- true
                             cur <- mdNextLine src le endPos
@@ -2112,7 +2114,7 @@ let mdLinkHypergraph (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array)
             elif k = MD_LINK then
                 let uOff = nodes.Core.A0.[i]
                 let uLen = nodes.Core.A1.[i]
-                if uLen >= 2 && uOff >= 0 && uOff + uLen <= textPool.Length && textPool.[uOff] = 35 then
+                if uLen >= 2 && uOff >= 0 && uOff <= textPool.Length - uLen && textPool.[uOff] = 35 then
                     let fragOff = uOff + 1
                     let fragLen = uLen - 1
                     let mutable j = 0
@@ -2213,51 +2215,52 @@ let mdFindEdgeTarget (edges: MdEdgeSoA) (meta: int array) (srcNodeId: int) (want
 /// Bulk-blit HTML-escaped emitter: scans safe runs with 16-wide packed-byte SIMD + `Bits.ctz` and copies via Array.blit.
 let mdEmitHtmlEscaped (out: int array) (pos: int array) (textPool: int array) (off: int) (len: int) (inAttr: bool) : unit =
     require (pos.Length >= 1)
-    if off >= 0 && len > 0 && off + len <= textPool.Length then
+    if off >= 0 && len > 0 && off <= textPool.Length - len then
         let endOff = off + len
-        let outCap = out.Length
-        let mutable i = off
-        let mutable op = pos.[0]
-        while i >= 0 && i < endOff do
-            let runStart = i
-            if inAttr then
-                let mutable simdOk = true
-                while simdOk && i + 16 <= endOff do
-                    let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62 ||| Simd.matchEq16 textPool i 34
-                    if m = 0 then i <- i + 16
-                    else
-                        let d = Bits.ctz m
-                        if d >= 0 && d < 16 then i <- i + d
-                        simdOk <- false
-                while i >= 0 && i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 && textPool.[i] <> 34 do
+        if endOff >= off && endOff <= textPool.Length then
+            let outCap = out.Length
+            let mutable i = off
+            let mutable op = pos.[0]
+            while i >= 0 && i < endOff do
+                let runStart = i
+                if inAttr then
+                    let mutable simdOk = true
+                    while simdOk && i + 16 <= endOff do
+                        let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62 ||| Simd.matchEq16 textPool i 34
+                        if m = 0 then i <- i + 16
+                        else
+                            let d = Bits.ctz m
+                            if d >= 0 && d < 16 then i <- i + d
+                            simdOk <- false
+                    while i >= 0 && i < endOff && i < textPool.Length && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 && textPool.[i] <> 34 do
+                        i <- i + 1
+                else
+                    let mutable simdOk = true
+                    while simdOk && i + 16 <= endOff do
+                        let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62
+                        if m = 0 then i <- i + 16
+                        else
+                            let d = Bits.ctz m
+                            if d >= 0 && d < 16 then i <- i + d
+                            simdOk <- false
+                    while i >= 0 && i < endOff && i < textPool.Length && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 do
+                        i <- i + 1
+                if i > runStart then
+                    let n = i - runStart
+                    if op >= 0 && op <= outCap - n then
+                        Array.blit textPool runStart out op n
+                        op <- op + n
+                if i >= 0 && i < endOff && i < textPool.Length then
+                    pos.[0] <- op
+                    let b = textPool.[i]
+                    if b = 38 then fdEmitStr out pos "&amp;"
+                    elif b = 60 then fdEmitStr out pos "&lt;"
+                    elif b = 62 then fdEmitStr out pos "&gt;"
+                    elif inAttr && b = 34 then fdEmitStr out pos "&quot;"
+                    else fdEmitByte out pos b
+                    op <- pos.[0]
                     i <- i + 1
-            else
-                let mutable simdOk = true
-                while simdOk && i + 16 <= endOff do
-                    let m = Simd.matchEq16 textPool i 38 ||| Simd.matchEq16 textPool i 60 ||| Simd.matchEq16 textPool i 62
-                    if m = 0 then i <- i + 16
-                    else
-                        let d = Bits.ctz m
-                        if d >= 0 && d < 16 then i <- i + d
-                        simdOk <- false
-                while i >= 0 && i < endOff && textPool.[i] <> 38 && textPool.[i] <> 60 && textPool.[i] <> 62 do
-                    i <- i + 1
-            if i > runStart then
-                let n = i - runStart
-                if op >= 0 && op + n <= outCap then
-                    Array.blit textPool runStart out op n
-                    op <- op + n
-            if i >= 0 && i < endOff then
-                pos.[0] <- op
-                let b = textPool.[i]
-                if b = 38 then fdEmitStr out pos "&amp;"
-                elif b = 60 then fdEmitStr out pos "&lt;"
-                elif b = 62 then fdEmitStr out pos "&gt;"
-                elif inAttr && b = 34 then fdEmitStr out pos "&quot;"
-                else fdEmitByte out pos b
-                op <- pos.[0]
-                i <- i + 1
-        pos.[0] <- op
+            pos.[0] <- op
 
 let rec mdRenderNodeHtml (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int array) (edges: MdEdgeSoA) (meta: int array) (startId: int) (walkSiblings: bool) (out: int array) (rState: int array) (depth: int) : unit =
     require (rState.Length >= 3 && meta.Length >= 8 && depth >= 0 && depth <= MD_MAX_DEPTH)
@@ -2304,7 +2307,7 @@ let rec mdRenderNodeHtml (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int ar
                 fdEmitStr out rState "<pre><code"
                 if a1 > 0 && a0 >= 0 then
                     let mutable langLen = 0
-                    while langLen < a1 && a0 + langLen < textPool.Length && not (fdIsInlineWs textPool.[a0 + langLen]) do
+                    while langLen < a1 && a0 < textPool.Length - langLen && not (fdIsInlineWs textPool.[a0 + langLen]) do
                         invariant (0 <= langLen)
                         langLen <- langLen + 1
                     if langLen > 0 then
@@ -2579,7 +2582,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
                 let delim = if fdBytesEqStr textPool a0 a1 "toml" then "+++\n" else "---\n"
                 fdEmitStr out sState delim
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 <= textPool.Length - d1 && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState delim
                 fdEmitByte out sState 10
@@ -2603,7 +2606,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
                 if a1 > 0 then fdEmitSlice out sState textPool a0 a1
                 fdEmitByte out sState 10
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 <= textPool.Length - d1 && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState "```\n\n"
             | MD_BLOCKQUOTE | MD_ALERT ->
@@ -2785,7 +2788,7 @@ let rec mdSerializeNode (nodes: MdNodeSoA) (attrs: MdAttrSoA) (textPool: int arr
             | MD_MATH_BLOCK ->
                 fdEmitStr out sState "$$\n"
                 fdEmitSlice out sState textPool d0 d1
-                if d1 > 0 && d0 >= 0 && d0 + d1 - 1 < textPool.Length && textPool.[d0 + d1 - 1] <> 10 then
+                if d1 > 0 && d0 >= 0 && d0 <= textPool.Length - d1 && textPool.[d0 + d1 - 1] <> 10 then
                     fdEmitByte out sState 10
                 fdEmitStr out sState "$$\n\n"
             | MD_MATH_INLINE ->
